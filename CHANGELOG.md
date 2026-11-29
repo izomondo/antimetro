@@ -4,6 +4,29 @@ Track new features, improvements, and bug fixes in **Antimetro** for Google Anti
 
 ---
 
+## v1.5.1
+
+**November 29, 2026**
+
+### Auto-Lists in Notes, Draft Promotion Race Fix, Context Breakdown Clarity, and Startup Polish
+
+This maintenance release adds automatic list continuation in **Notes**, clarifies the `Files & tools` context breakdown category, removes accidental chat-switching clicks from **Search**, and fixes three subtle edge cases around cold startups, expired quota checks, expanded note focus, and empty-chat draft promotion. It includes **3 improvements** and **4 fixes**.
+
+### Improvements (3)
+
+- **Auto-continuing lists in Notes (`Enter` / `Shift+Enter`):** Pressing `Enter` or `Shift+Enter` inside a bulleted (`- `, `* `, `• `) or numbered (`1. `, `1) `) line automatically inserts the next list item (`2. `, `3. `, etc.), while pressing it on an empty item exits the list cleanly with full `Ctrl+Z` undo preservation.
+- **Clearer context breakdown (`Files & tools`):** Renamed `Tools` to `Files & tools` in the token breakdown tooltip to accurately reflect file reads, search outputs, and command logs, and moved `SYSTEM_MESSAGE` entries into `System`.
+- **Calmer Search result headers:** Removed clickable chat-jumping links from global **Search** result titles so clicking anywhere in a result card reliably expands it without accidentally switching conversations.
+
+### Fixes (4)
+
+- **Prevented resurrected empty-chat drafts (`draft_epoch`):** Added a server-side draft generation counter (`draft_epoch`) and cross-window `BroadcastChannel` sync so delayed autosave requests from an empty chat never recreate `__draft__.json` after notes have been promoted into a started conversation (any remaining unsaved edits are routed straight to the new chat).
+- **Fixed collapsed note card not closing on outside host click:** Clicking a collapsed note card to read it now transfers focus to the card frame without focusing the text editor, ensuring clicks anywhere in empty Antigravity space collapse the card reliably before entering edit mode.
+- **Eliminated false busy rainbow flash on cold Antigravity startup:** On startup before the Language Server finishes loading trajectories, older unmodified transcript files (`>= 20s`) no longer trigger a brief false busy/thinking flash or spurious turn-completion triggers when switching from an active chat to an idle one.
+- **Immediate refresh for expired quota buckets on startup & wake:** Opening Antimetro, switching chats, or returning from sleep now immediately forces a fresh server quota check if any non-full quota bucket's `reset_time` has already passed instead of waiting up to 60 seconds for the background loop.
+
+---
+
 ## v1.5.0
 
 **November 28, 2026**

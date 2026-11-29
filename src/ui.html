@@ -1180,6 +1180,10 @@
     cursor: pointer;
     transition: border-color 0.28s ease, background-color 0.22s ease;
   }
+  .note-block:focus,
+  .search-block:focus {
+    outline: none;
+  }
   .note-block:hover,
   .search-block:hover {
     border-color: color-mix(in srgb, var(--am-fg) 22%, transparent);
@@ -1421,47 +1425,16 @@
     pointer-events: none;
   }
   .search-chat-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
     max-width: 100%;
-    align-self: flex-start;
-    padding: 0;
-    border: none;
-    background: transparent;
     font-size: 12px;
     font-weight: 600;
     color: var(--am-muted);
-    text-align: left;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .search-chat-title-text {
-    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .search-chat-title.is-current {
     color: var(--am-accent);
-  }
-  .search-chat-title.is-link {
-    cursor: pointer;
-    transition: color 0.15s ease;
-  }
-  .search-chat-title.is-link:hover {
-    color: var(--am-accent);
-  }
-  .search-chat-jump {
-    flex-shrink: 0;
-    font-size: 11px;
-    line-height: 1;
-    opacity: 0.65;
-    transition: opacity 0.15s ease, transform 0.15s ease;
-  }
-  .search-chat-title.is-link:hover .search-chat-jump {
-    opacity: 1;
-    transform: translate(1px, -1px);
   }
   .search-input::placeholder {
     color: var(--am-muted);
@@ -1769,7 +1742,7 @@
       <div class="about-collapsible-inner">
         <div class="about-card-box">
           <div class="about-head">
-            <span class="about-title">Antimetro v1.5.0</span>
+            <span class="about-title">Antimetro v1.5.1</span>
             <span class="about-author">by izomondo</span>
           </div>
           <div class="about-compat">Tested on Antigravity 2.36.0</div>
@@ -1862,7 +1835,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
-  const APP_VERSION = "1.5.0";
+  const APP_VERSION = "1.5.1";
   const UPDATE_CHECK_INTERVAL_SEC = 86400;
   const GITHUB_LATEST_API = "https://api.github.com/repos/izomondo/antimetro/releases/latest";
   const GITHUB_RELEASES_URL = "https://github.com/izomondo/antimetro/releases/latest";
@@ -1939,6 +1912,7 @@
       timer: null,
       loadingConv: "",
       expandedCardId: null,
+      draftEpoch: null,
     },
     search: {
       conv: "",
@@ -3456,19 +3430,38 @@
     }, 1500);
   }
 
+  const notesDraftChannel = (() => {
+    try {
+      return typeof BroadcastChannel === "function" ? new BroadcastChannel("antimetro-draft") : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  function broadcastDraftEvent(msg) {
+    if (!notesDraftChannel || !msg) return;
+    try {
+      notesDraftChannel.postMessage(msg);
+    } catch (_) {}
+  }
+
   async function saveNotesFor(key, payload, seq, keepalive) {
     const convPayload = key === DRAFT_KEY ? "" : key;
     const attemptIds = Array.from(state.notes.dirtyCardIds);
+    const bodyObj = {
+      conversationId: convPayload,
+      draft: payload.draft,
+      cards: payload.cards,
+      next_id: payload.nextId,
+    };
+    if (key === DRAFT_KEY && state.notes.draftEpoch !== null) {
+      bodyObj.draft_epoch = state.notes.draftEpoch;
+    }
     try {
       const res = await apiFetch("/api/notes", {
         method: "POST",
         keepalive: Boolean(keepalive),
-        body: JSON.stringify({
-          conversationId: convPayload,
-          draft: payload.draft,
-          cards: payload.cards,
-          next_id: payload.nextId,
-        }),
+        body: JSON.stringify(bodyObj),
       });
       if (!res.ok) {
         let serverMsg = "";
@@ -3481,17 +3474,40 @@
         err.serverMsg = serverMsg;
         throw err;
       }
+      let resData = null;
+      if (!keepalive) {
+        try {
+          resData = await res.json();
+        } catch (_) {}
+      }
+      const nextEpoch = resData && Number.isFinite(Number(resData.draft_epoch))
+        ? Number(resData.draft_epoch)
+        : null;
+      const staleDraft = Boolean(resData && resData.stale_draft);
+      if (nextEpoch !== null) {
+        state.notes.draftEpoch = Math.max(state.notes.draftEpoch || 0, nextEpoch);
+      }
       if (state.notes.conv === key) {
         state.notes.savedSeq = Math.max(state.notes.savedSeq, seq);
         if (state.notes.seq === seq && !state.notes.dirty) {
           setNoteDot(false, "");
         }
       }
+      if (key === DRAFT_KEY && !staleDraft) {
+        broadcastDraftEvent({
+          type: "draft-updated",
+          epoch: state.notes.draftEpoch,
+          cards: payload.cards,
+          nextId: payload.nextId,
+        });
+      }
+      return { ok: true, staleDraft, draftEpoch: state.notes.draftEpoch };
     } catch (err) {
       if (state.notes.conv === key && state.notes.seq === seq) {
         state.notes.dirty = true;
         setNoteDot(true, err && err.serverMsg ? err.serverMsg : "Save failed", attemptIds);
       }
+      return { ok: false, staleDraft: false, draftEpoch: state.notes.draftEpoch };
     }
   }
 
@@ -3557,6 +3573,8 @@
     }
     if (document.activeElement === editor) {
       editor.blur();
+    } else if (document.activeElement === cardEl) {
+      cardEl.blur();
     }
     if (card && !card.text.trim() && !card.pinned) {
       if (state.notes.timer) {
@@ -3641,6 +3659,16 @@
           }
         });
       }
+    } else if (!isSolo) {
+      // Ensure the sidecar webview holds focus so clicking empty host space triggers window blur
+      try {
+        window.focus();
+      } catch (_) {}
+      try {
+        cardEl.focus({ preventScroll: true });
+      } catch (_) {
+        cardEl.focus();
+      }
     }
   }
 
@@ -3657,6 +3685,7 @@
   function buildNoteBlockElement(card, solo) {
     const el = document.createElement("div");
     el.className = "note-block" + (card.pinned ? " pinned" : "") + (solo ? " expanded is-solo" : "") + (solo && !card.text ? " is-solo-empty" : "");
+    el.tabIndex = -1;
     el.dataset.cardId = String(card.id);
 
     const head = document.createElement("div");
@@ -3780,6 +3809,81 @@
     editor.addEventListener("mousedown", (e) => {
       if (editor.readOnly && e.button === 0) {
         e.preventDefault();
+      }
+    });
+
+    editor.addEventListener("keydown", (e) => {
+      if (
+        e.key !== "Enter" ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        e.isComposing ||
+        editor.readOnly
+      ) {
+        return;
+      }
+      const start = editor.selectionStart || 0;
+      const end = editor.selectionEnd || 0;
+      if (start !== end) return;
+
+      const val = editor.value;
+      const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+      const nextNl = val.indexOf("\n", start);
+      const lineEnd = nextNl === -1 ? val.length : nextNl;
+      const lineBefore = val.slice(lineStart, start);
+      const lineAfter = val.slice(start, lineEnd);
+
+      let nextPrefix = "";
+      let isEmptyItem = false;
+
+      const bulletMatch = lineBefore.match(/^([ \t]*)([-*•])([ \t]+)(.*)$/);
+      if (bulletMatch) {
+        const [, indent, marker, , rest] = bulletMatch;
+        isEmptyItem = !rest.trim() && !lineAfter.trim();
+        nextPrefix = indent + marker + " ";
+      } else {
+        const numMatch = lineBefore.match(/^([ \t]*)(\d+)([.)])([ \t]+)(.*)$/);
+        if (numMatch) {
+          const [, indent, numStr, delim, , rest] = numMatch;
+          isEmptyItem = !rest.trim() && !lineAfter.trim();
+          nextPrefix = indent + String(Number(numStr) + 1) + delim + " ";
+        }
+      }
+
+      if (!nextPrefix) return;
+      e.preventDefault();
+
+      const expectedVal = isEmptyItem
+        ? val.slice(0, lineStart) + val.slice(start)
+        : val.slice(0, start) + "\n" + nextPrefix + val.slice(end);
+      const expectedCaret = isEmptyItem
+        ? lineStart
+        : start + 1 + nextPrefix.length;
+
+      if (isEmptyItem) {
+        editor.setSelectionRange(lineStart, start);
+        try {
+          document.execCommand && document.execCommand("insertText", false, "");
+        } catch (_) {}
+        if (editor.value !== expectedVal) {
+          editor.setRangeText("", lineStart, start, "end");
+          editor.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      } else {
+        const insertion = "\n" + nextPrefix;
+        try {
+          document.execCommand && document.execCommand("insertText", false, insertion);
+        } catch (_) {}
+        if (editor.value !== expectedVal) {
+          editor.setRangeText(insertion, start, end, "end");
+          editor.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+      if (editor.selectionStart !== expectedCaret) {
+        try {
+          editor.setSelectionRange(expectedCaret, expectedCaret);
+        } catch (_) {}
       }
     });
 
@@ -4446,6 +4550,7 @@
     const prevKey = state.notes.conv;
     const prevSnap = hadDirtyPrev ? currentNotesSnapshot() : null;
     const prevSeq = state.notes.seq;
+    const prevDraftEpoch = state.notes.draftEpoch;
 
     cancelAllDeleteConfirms();
     state.notes.conv = key;
@@ -4460,8 +4565,13 @@
     syncNotesActions();
     state.notes.loadingConv = key;
 
+    let promotedStaleDraft = false;
     if (hadDirtyPrev && prevKey && prevSnap) {
-      await saveNotesFor(prevKey, prevSnap, prevSeq, false);
+      const saveRes = await saveNotesFor(prevKey, prevSnap, prevSeq, false);
+      if (prevKey === DRAFT_KEY && key !== DRAFT_KEY && saveRes && saveRes.staleDraft) {
+        promotedStaleDraft = true;
+        await saveNotesFor(key, prevSnap, 0, false);
+      }
     }
 
     try {
@@ -4469,6 +4579,14 @@
       const res = await apiFetch("/api/notes?" + q.toString(), { method: "GET" });
       if (!res.ok) return;
       const data = await res.json();
+      const serverEpoch = Number.isFinite(Number(data.draft_epoch)) ? Number(data.draft_epoch) : null;
+      if (serverEpoch !== null) {
+        const epochAdvanced = prevDraftEpoch !== null && serverEpoch > prevDraftEpoch;
+        state.notes.draftEpoch = Math.max(state.notes.draftEpoch || 0, serverEpoch);
+        if (prevKey === DRAFT_KEY && key !== DRAFT_KEY && (epochAdvanced || promotedStaleDraft)) {
+          broadcastDraftEvent({ type: "draft-promoted", epoch: state.notes.draftEpoch });
+        }
+      }
       if (state.notes.conv === key && !state.notes.dirty && state.notes.seq === 0) {
         state.notes.cards = Array.isArray(data.cards)
           ? data.cards
@@ -4940,18 +5058,6 @@
     return matches;
   }
 
-  function openConversationInHost(convId) {
-    if (!convId || convId === DRAFT_KEY) return;
-    if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.toggleConversation === "function") {
-      window.sidecar.ui.toggleConversation(convId);
-    } else if (window.parent && window.parent !== window) {
-      window.parent.postMessage({
-        type: "toggle-conversation",
-        payload: { conversationId: convId },
-      }, "*");
-    }
-  }
-
   function renderSearchResults(query) {
     const vp = $("ws-viewport");
     const countEl = $("search-count");
@@ -5057,7 +5163,7 @@
       bindAutoHideScrollbar(body);
 
       el.addEventListener("click", (e) => {
-        if (e.target.closest(".notes-action, .search-chat-title.is-link")) return;
+        if (e.target.closest(".notes-action")) return;
         if (!el.classList.contains("expanded")) {
           expandSearchBlock(el);
         }
@@ -5067,37 +5173,14 @@
       if (isAllScope && r.chat_title) {
         const isCurrent = Boolean(r.is_current);
         const isArchived = !isCurrent && Boolean(r.chat_archived);
-        const canJump = !isCurrent && Boolean(r.conv_id) && r.conv_id !== DRAFT_KEY;
         const suffix = isCurrent ? " · current" : (isArchived ? " · archived" : "");
         const titleText = r.chat_title + suffix;
-        if (canJump) {
-          const titleBtn = document.createElement("button");
-          titleBtn.type = "button";
-          titleBtn.className = "search-chat-title is-link";
-          const txtSpan = document.createElement("span");
-          txtSpan.className = "search-chat-title-text";
-          txtSpan.textContent = titleText;
-          const jumpSpan = document.createElement("span");
-          jumpSpan.className = "search-chat-jump";
-          jumpSpan.setAttribute("aria-hidden", "true");
-          jumpSpan.textContent = "↗";
-          titleBtn.appendChild(txtSpan);
-          titleBtn.appendChild(jumpSpan);
-          setTip(titleBtn, "Open chat: " + r.chat_title);
-          titleBtn.addEventListener("mousedown", (e) => e.preventDefault());
-          titleBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            openConversationInHost(r.conv_id);
-          });
-          el.appendChild(titleBtn);
-        } else {
-          const titleEl = document.createElement("div");
-          titleEl.className = "search-chat-title" + (isCurrent ? " is-current" : "");
-          titleEl.textContent = titleText;
-          titleEl.setAttribute("data-tip-overflow", "1");
-          setTip(titleEl, titleText);
-          el.appendChild(titleEl);
-        }
+        const titleEl = document.createElement("div");
+        titleEl.className = "search-chat-title" + (isCurrent ? " is-current" : "");
+        titleEl.textContent = titleText;
+        titleEl.setAttribute("data-tip-overflow", "1");
+        setTip(titleEl, titleText);
+        el.appendChild(titleEl);
       }
       el.appendChild(body);
       vp.appendChild(el);
@@ -5655,6 +5738,52 @@
     };
   }
 
+  if (notesDraftChannel) {
+    notesDraftChannel.onmessage = (ev) => {
+      const msg = ev && ev.data;
+      if (!msg || typeof msg !== "object") return;
+      const msgEpoch = Number.isFinite(Number(msg.epoch)) ? Number(msg.epoch) : null;
+      if (msg.type === "draft-promoted") {
+        if (msgEpoch !== null) {
+          state.notes.draftEpoch = Math.max(state.notes.draftEpoch || 0, msgEpoch);
+        }
+        if (state.notes.conv === DRAFT_KEY) {
+          if (state.notes.timer) {
+            clearTimeout(state.notes.timer);
+            state.notes.timer = null;
+          }
+          state.notes.cards = [];
+          state.notes.nextId = 1;
+          state.notes.dirty = false;
+          state.notes.seq = 0;
+          state.notes.savedSeq = 0;
+          setNoteDot(false, "");
+          renderWorkspace();
+          syncNotesActions();
+        }
+      } else if (msg.type === "draft-updated") {
+        if (msgEpoch !== null) {
+          state.notes.draftEpoch = Math.max(state.notes.draftEpoch || 0, msgEpoch);
+        }
+        if (state.notes.conv === DRAFT_KEY && !state.notes.dirty && !isSearching()) {
+          state.notes.cards = Array.isArray(msg.cards)
+            ? msg.cards
+                .map((c) => ({
+                  id: Number(c.id) || 1,
+                  text: String(c.text || ""),
+                  pinned: Boolean(c.pinned),
+                }))
+                .filter((c) => Boolean(c.text && c.text.trim()) || c.pinned)
+            : [];
+          sortNoteCards();
+          state.notes.nextId = Number(msg.nextId) || (state.notes.cards.length + 1);
+          renderWorkspace();
+          syncNotesActions();
+        }
+      }
+    };
+  }
+
   function applyActiveQuotaGroup(group) {
     const gEl = $("quota-gemini");
     const oEl = $("quota-other");
@@ -5672,7 +5801,7 @@
       return;
     }
     const items = [
-      ["Tools", Number(b.tools) || 0],
+      ["Files & tools", Number(b.tools) || 0],
       ["System", Number(b.system) || 0],
       ["Replies", Number(b.replies) || 0],
       ["Summary", Number(b.summary) || 0],
@@ -5727,6 +5856,16 @@
     fetchQuota(true);
   }
 
+  function needsExpiredQuotaForce(q) {
+    const expKey = expiredQuotaResetKey(q);
+    if (!expKey) return "";
+    const now = Date.now();
+    if (expKey !== state.lastExpiredResetForceKey || (now - state.lastExpiredResetForceAt) >= 300000) {
+      return expKey;
+    }
+    return "";
+  }
+
   async function fetchQuota(force) {
     try {
       const url = force ? "/api/quota?force=1" : "/api/quota";
@@ -5740,6 +5879,16 @@
           quotaChannel.postMessage(data);
         } catch (_) {}
       }
+      if (!force && !document.hidden) {
+        const expKey = needsExpiredQuotaForce(data);
+        if (expKey) {
+          const now = Date.now();
+          state.lastExpiredResetForceKey = expKey;
+          state.lastExpiredResetForceAt = now;
+          state.lastQuotaForceAt = now;
+          await fetchQuota(true);
+        }
+      }
     } catch (_) {
     }
   }
@@ -5749,12 +5898,9 @@
     state.quotaTimer = setTimeout(async () => {
       state.quotaTimer = null;
       if (!document.hidden) {
-        const expKey = expiredQuotaResetKey(state.lastQuota);
-        const now = Date.now();
-        const needForceReset =
-          Boolean(expKey) &&
-          (expKey !== state.lastExpiredResetForceKey || (now - state.lastExpiredResetForceAt) >= 300000);
-        if (needForceReset) {
+        const expKey = needsExpiredQuotaForce(state.lastQuota);
+        if (expKey) {
+          const now = Date.now();
           state.lastExpiredResetForceKey = expKey;
           state.lastExpiredResetForceAt = now;
           state.lastQuotaForceAt = now;
@@ -5903,6 +6049,7 @@
     const nowBusy = Boolean(d.is_busy || d.compact_in_flight);
     const isBrandNewConv = state.lastQuotaConv === "" && Boolean(conv) && nowBusy && tokens > 0;
     if (state.lastQuotaConv !== conv && !isBrandNewConv) {
+      state.wasBusy = false;
       state.lastQuotaConv = conv;
       state.lastQuotaTokens = tokens;
       if (state.quotaActiveTimer) {

@@ -109,6 +109,7 @@ struct SettingsStore {
     chat_order: Vec<String>,
     draft: Settings,
     draft_updated_at: u64,
+    draft_epoch: u64,
     has_pending_draft: bool,
     cutoffs: HashMap<String, RevertCutoff>,
     cutoff_order: Vec<String>,
@@ -276,6 +277,7 @@ struct ChatScanState {
     prev_planner_output: u64,
     pending_user_bytes: u64,
     pending_tool_bytes: u64,
+    pending_system_bytes: u64,
 }
 
 impl ChatScanState {
@@ -512,6 +514,7 @@ fn main() {
             chat_order: loaded.chat_order,
             draft: loaded.draft,
             draft_updated_at: loaded.draft_updated_at,
+            draft_epoch: 1,
             has_pending_draft,
             cutoffs: loaded.cutoffs,
             cutoff_order: loaded.cutoff_order,
@@ -1278,6 +1281,7 @@ fn maybe_promote_draft(state: &AppState, conv: &str) {
         store.has_pending_draft = false;
     }
     if promoted {
+        store.draft_epoch = store.draft_epoch.saturating_add(1);
         store.rev = store.rev.saturating_add(1);
     }
     let _ = save_settings_store(&store);
@@ -1648,12 +1652,18 @@ fn handle_get_notes(state: &AppState, conv: &str) -> (u16, String) {
     let Ok(_guard) = state.notes_lock.lock() else {
         return (500, r#"{"error":"Internal lock error"}"#.to_string());
     };
+    let draft_epoch = state.settings.lock().map(|s| s.draft_epoch).unwrap_or(1);
     match read_notes_data(&state.notes_dir, target) {
         Ok(mut data) => {
             if data.cards.len() > MAX_NOTE_CARDS {
                 data.cards.truncate(MAX_NOTE_CARDS);
             }
-            (200, data.to_json())
+            let mut json = data.to_json();
+            if json.ends_with('}') {
+                json.pop();
+                json.push_str(&format!(r#","draft_epoch":{draft_epoch}}}"#));
+            }
+            (200, json)
         }
         Err(e) => (
             500,
@@ -1672,6 +1682,11 @@ fn handle_post_notes(state: &AppState, body: &[u8]) -> (u16, String) {
         return (400, r#"{"error":"Invalid conversation ID for notes"}"#.to_string());
     }
     let target = if is_draft { DRAFT_CONV_ID } else { conv.as_str() };
+    let client_draft_epoch = if is_draft {
+        parse_json_u64_field(body, "draft_epoch")
+    } else {
+        None
+    };
 
     let Some(data) = parse_notes_data(body) else {
         return (400, r#"{"error":"Invalid notes payload"}"#.to_string());
@@ -1695,17 +1710,36 @@ fn handle_post_notes(state: &AppState, body: &[u8]) -> (u16, String) {
         return (500, r#"{"error":"Internal lock error"}"#.to_string());
     };
 
-    if let Err(msg) = write_notes_data(&state.notes_dir, target, &data) {
-        return (500, format!(r#"{{"error":"{}"}}"#, json_escape(&msg)));
+    if is_draft {
+        let Ok(mut store) = state.settings.lock() else {
+            return (500, r#"{"error":"Internal lock error"}"#.to_string());
+        };
+        if let Some(ce) = client_draft_epoch {
+            if ce != store.draft_epoch {
+                return (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"stale_draft":true,"draft_epoch":{}}}"#,
+                        store.draft_epoch
+                    ),
+                );
+            }
+        }
+        if let Err(msg) = write_notes_data(&state.notes_dir, target, &data) {
+            return (500, format!(r#"{{"error":"{}"}}"#, json_escape(&msg)));
+        }
+        let has_draft = !data.is_empty() || store.draft != Settings::default();
+        store.has_pending_draft = has_draft;
+        store.draft_updated_at = if has_draft { unix_now_secs() } else { 0 };
+        let _ = save_settings_store(&store);
+        return (
+            200,
+            format!(r#"{{"ok":true,"draft_epoch":{}}}"#, store.draft_epoch),
+        );
     }
 
-    if is_draft {
-        if let Ok(mut store) = state.settings.lock() {
-            let has_draft = !data.is_empty() || store.draft != Settings::default();
-            store.has_pending_draft = has_draft;
-            store.draft_updated_at = if has_draft { unix_now_secs() } else { 0 };
-            let _ = save_settings_store(&store);
-        }
+    if let Err(msg) = write_notes_data(&state.notes_dir, target, &data) {
+        return (500, format!(r#"{{"error":"{}"}}"#, json_escape(&msg)));
     }
 
     (200, r#"{"ok":true}"#.to_string())
@@ -1730,7 +1764,7 @@ fn handle_post_compact(state: &AppState, body: &[u8]) -> (u16, String) {
         .ok()
         .and_then(|s| s.cutoffs.get(&conv).copied());
     let mut scan = update_chat_scan(state, &conv, &path, meta.len(), cutoff);
-    apply_ls_live_to_summary(&mut scan, resolve_ls_live_status(state, &conv));
+    apply_ls_live_to_summary(&mut scan, resolve_ls_live_status(state, &conv), is_meta_recent(&meta));
     if !scan.has_context_data {
         return (200, r#"{"ok":false,"error":"Nothing to compact yet"}"#.to_string());
     }
@@ -1800,7 +1834,7 @@ fn handle_post_undo_compact(state: &AppState, body: &[u8]) -> (u16, String) {
         .ok()
         .and_then(|s| s.cutoffs.get(&conv).copied());
     let mut scan = update_chat_scan(state, &conv, &path, meta.len(), cutoff);
-    apply_ls_live_to_summary(&mut scan, resolve_ls_live_status(state, &conv));
+    apply_ls_live_to_summary(&mut scan, resolve_ls_live_status(state, &conv), is_meta_recent(&meta));
     if scan.is_busy {
         return (
             200,
@@ -2781,8 +2815,27 @@ fn prune_deleted_chats(
     removed
 }
 
-fn apply_ls_live_to_summary(scan: &mut ChatScanSummary, ls: LsLiveConvStatus) {
+fn is_meta_recent(meta: &fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|d| d < Duration::from_secs(20))
+}
+
+fn apply_ls_live_to_summary(
+    scan: &mut ChatScanSummary,
+    ls: LsLiveConvStatus,
+    file_recently_modified: bool,
+) {
     if !ls.known {
+        // On cold startup before LS finishes loading trajectories, stale transcript markers
+        // in an older untouched file must not trigger a false busy/thinking flash.
+        if !file_recently_modified {
+            scan.is_busy = false;
+            scan.has_bg_work = false;
+            scan.compact_in_flight = false;
+            scan.turn_finished = false;
+        }
         return;
     }
     if ls.is_running || ls.has_bg_task {
@@ -4026,9 +4079,13 @@ fn apply_step_to_scan(pending: &mut ChatScanState, m: &StepMetrics) {
         pending.pending_user_bytes = pending
             .pending_user_bytes
             .saturating_add(m.content_bytes.max(1));
-    } else if matches!(m.kind, StepKind::Generic | StepKind::SystemMessage) {
+    } else if m.kind == StepKind::Generic {
         pending.pending_tool_bytes = pending
             .pending_tool_bytes
+            .saturating_add(m.content_bytes.max(1));
+    } else if m.kind == StepKind::SystemMessage {
+        pending.pending_system_bytes = pending
+            .pending_system_bytes
             .saturating_add(m.content_bytes.max(1));
     }
 
@@ -4058,6 +4115,7 @@ fn apply_step_to_scan(pending: &mut ChatScanState, m: &StepMetrics) {
         pending.prev_planner_output = 0;
         pending.pending_user_bytes = 0;
         pending.pending_tool_bytes = 0;
+        pending.pending_system_bytes = 0;
     } else if m.kind == StepKind::PlannerResponse && m.has_tokens {
         let total = m.cache_read_tokens.saturating_add(m.input_tokens);
         if total > 0 {
@@ -4099,23 +4157,28 @@ fn apply_step_to_scan(pending: &mut ChatScanState, m: &StepMetrics) {
                     if rem > 0 {
                         let ub = pending.pending_user_bytes;
                         let tb = pending.pending_tool_bytes;
-                        if tb > 0 && ub == 0 {
-                            pending.breakdown.tools = pending.breakdown.tools.saturating_add(rem);
-                        } else if ub > 0 && tb == 0 {
-                            pending.breakdown.user = pending.breakdown.user.saturating_add(rem);
-                        } else if ub > 0 && tb > 0 {
-                            let sum_b = ub.saturating_add(tb);
-                            let user_part = ((rem as u128)
-                                .saturating_mul(ub as u128)
-                                / (sum_b as u128)) as u64;
+                        let sb = pending.pending_system_bytes;
+                        let sum_b = ub.saturating_add(tb).saturating_add(sb);
+                        if sum_b == 0 {
+                            pending.breakdown.system = pending.breakdown.system.saturating_add(rem);
+                        } else {
+                            let user_part = if ub > 0 {
+                                ((rem as u128).saturating_mul(ub as u128) / (sum_b as u128)) as u64
+                            } else {
+                                0
+                            };
+                            let tool_part = if tb > 0 {
+                                ((rem as u128).saturating_mul(tb as u128) / (sum_b as u128)) as u64
+                            } else {
+                                0
+                            };
+                            let sys_part = rem.saturating_sub(user_part).saturating_sub(tool_part);
                             pending.breakdown.user =
                                 pending.breakdown.user.saturating_add(user_part);
-                            pending.breakdown.tools = pending
-                                .breakdown
-                                .tools
-                                .saturating_add(rem.saturating_sub(user_part));
-                        } else {
-                            pending.breakdown.system = pending.breakdown.system.saturating_add(rem);
+                            pending.breakdown.tools =
+                                pending.breakdown.tools.saturating_add(tool_part);
+                            pending.breakdown.system =
+                                pending.breakdown.system.saturating_add(sys_part);
                         }
                     }
                 } else if total < prev_total {
@@ -4125,6 +4188,7 @@ fn apply_step_to_scan(pending: &mut ChatScanState, m: &StepMetrics) {
             pending.prev_planner_output = m.output_tokens;
             pending.pending_user_bytes = 0;
             pending.pending_tool_bytes = 0;
+            pending.pending_system_bytes = 0;
         }
     }
 
@@ -4204,6 +4268,7 @@ fn build_context_json(state: &AppState, conv: &str, req_etag: &str) -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
 
+    let recent = is_meta_recent(&meta);
     let ls_live = resolve_ls_live_status(state, conv);
     let ls_tag = if ls_live.known {
         format!(
@@ -4211,6 +4276,8 @@ fn build_context_json(state: &AppState, conv: &str, req_etag: &str) -> String {
             if ls_live.is_running { 1 } else { 0 },
             if ls_live.has_bg_task { 1 } else { 0 }
         )
+    } else if recent {
+        ":r".to_string()
     } else {
         String::new()
     };
@@ -4237,7 +4304,7 @@ fn build_context_json(state: &AppState, conv: &str, req_etag: &str) -> String {
     }
 
     let mut scan = update_chat_scan(state, conv, &path, size, cutoff);
-    apply_ls_live_to_summary(&mut scan, ls_live);
+    apply_ls_live_to_summary(&mut scan, ls_live, recent);
     let json = format_scan_json(&etag, &settings_json, &scan);
 
     if let Ok(mut guard) = state.cache.lock() {
@@ -5162,6 +5229,7 @@ mod tests {
                 chat_order: Vec::new(),
                 draft: Settings::default(),
                 draft_updated_at: 0,
+                draft_epoch: 1,
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
@@ -5239,6 +5307,7 @@ mod tests {
                 chat_order: Vec::new(),
                 draft: Settings::default(),
                 draft_updated_at: 0,
+                draft_epoch: 1,
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
@@ -5436,6 +5505,7 @@ mod tests {
                 chat_order: Vec::new(),
                 draft: Settings::default(),
                 draft_updated_at: 0,
+                draft_epoch: 1,
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
@@ -5528,18 +5598,27 @@ mod tests {
         assert!(!sum_final.has_bg_work);
         assert!(sum_final.turn_finished);
 
+        // Unknown LS state on an older untouched file clears stale busy/bg flags (e.g. cold restart)
+        sum_final.is_busy = true;
+        sum_final.has_bg_work = true;
+        sum_final.compact_in_flight = true;
+        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus::default(), false);
+        assert!(!sum_final.is_busy);
+        assert!(!sum_final.has_bg_work);
+        assert!(!sum_final.compact_in_flight);
+
         // Live LS idle status clears stale busy/bg state (e.g. quota error or server restart)
         sum_final.is_busy = true;
         sum_final.has_bg_work = true;
         sum_final.compact_in_flight = true;
-        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, has_bg_task: false });
+        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, has_bg_task: false }, true);
         assert!(!sum_final.is_busy);
         assert!(!sum_final.has_bg_work);
         assert!(!sum_final.compact_in_flight);
 
         // Live LS background task forces busy state & hides Undo
         sum_final.undo_step_index = Some(3);
-        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, has_bg_task: true });
+        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, has_bg_task: true }, true);
         assert!(sum_final.is_busy);
         assert!(sum_final.has_bg_work);
         assert_eq!(sum_final.undo_step_index, None);
@@ -5625,6 +5704,7 @@ mod tests {
                 chat_order: vec![live_id.to_string(), archived_id.to_string(), deleted_id.to_string()],
                 draft: Settings::default(),
                 draft_updated_at: 0,
+                draft_epoch: 1,
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
@@ -5684,6 +5764,7 @@ mod tests {
                 chat_order: Vec::new(),
                 draft: Settings::default(),
                 draft_updated_at: 0,
+                draft_epoch: 1,
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
@@ -5743,27 +5824,103 @@ mod tests {
             r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10000,"cache_read_tokens":0,"output_tokens":500,"tool_calls":[{"name":"read_file"}]}"#,
             r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"file output contents here"}"#,
             r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":4500,"cache_read_tokens":10000,"output_tokens":300,"content":"done"}"#,
-            r#"{"step_index":4,"type":"USER_INPUT","status":"DONE","content":"next question"}"#,
-            r#"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":800,"cache_read_tokens":14500,"output_tokens":200,"content":"answer"}"#,
+            r#"{"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"system notice"}"#,
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":700,"cache_read_tokens":14500,"output_tokens":100,"content":"ok"}"#,
+            r#"{"step_index":6,"type":"USER_INPUT","status":"DONE","content":"next question"}"#,
+            r#"{"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":600,"cache_read_tokens":15200,"output_tokens":200,"content":"answer"}"#,
         ];
         let mut scan = ChatScanState::default();
         for raw in lines {
             let m = parse_line(raw.as_bytes()).expect("parse line");
             push_step_to_scan(&mut scan, m);
         }
-        assert_eq!(scan.context_tokens, 15_300);
-        assert_eq!(scan.breakdown.total(), 15_300);
+        assert_eq!(scan.context_tokens, 15_800);
+        assert_eq!(scan.breakdown.total(), 15_800);
         assert_eq!(scan.breakdown.tools, 4_000);
-        assert_eq!(scan.breakdown.replies, 800);
-        assert!(scan.breakdown.system > 9_000);
+        assert_eq!(scan.breakdown.replies, 900);
+        assert!(scan.breakdown.system > 10_000);
         assert!(scan.breakdown.user >= 500);
 
         let cp = parse_line(
-            br#"{"step_index":6,"type":"CHECKPOINT","status":"DONE","output_tokens":2400}"#,
+            br#"{"step_index":8,"type":"CHECKPOINT","status":"DONE","output_tokens":2400}"#,
         )
         .expect("checkpoint");
         push_step_to_scan(&mut scan, cp);
         assert_eq!(scan.breakdown.summary, 2_400);
         assert_eq!(scan.breakdown.total(), 2_400);
+    }
+
+    #[test]
+    fn stale_draft_post_after_promote_does_not_resurrect_draft_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "antimetro_test_draft_epoch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let notes_dir = dir.join("notes");
+        let new_conv = "33333333-3333-3333-3333-333333333333";
+        let new_t = transcript_path(&dir, new_conv);
+        fs::create_dir_all(new_t.parent().unwrap()).unwrap();
+        fs::write(&new_t, "{\"step_index\":0,\"type\":\"USER_INPUT\"}\n").unwrap();
+
+        let state = AppState {
+            app_data: dir.clone(),
+            notes_dir: notes_dir.clone(),
+            token: None,
+            default_conv: None,
+            ls_address: None,
+            csrf_token: None,
+            preload_js: String::new(),
+            settings: Arc::new(Mutex::new(SettingsStore {
+                chats: HashMap::new(),
+                chat_order: Vec::new(),
+                draft: Settings::default(),
+                draft_updated_at: 0,
+                draft_epoch: 1,
+                has_pending_draft: false,
+                cutoffs: HashMap::new(),
+                cutoff_order: Vec::new(),
+                update_checked_at: 0,
+                latest_version: String::new(),
+                rev: 1,
+                path: dir.join("settings.json"),
+            })),
+            notes_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            scans: Arc::new(Mutex::new(HashMap::new())),
+            chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
+            ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            last_prune_at: Arc::new(Mutex::new(None)),
+            search_gen: Arc::new(AtomicUsize::new(0)),
+            done_sound_mp3: Arc::new(OnceLock::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (st1, body1) = handle_post_notes(
+            &state,
+            br#"{"conversationId":"","draft":"","cards":[{"id":1,"text":"Empty chat note","pinned":false}],"next_id":2,"draft_epoch":1}"#,
+        );
+        assert_eq!(st1, 200);
+        assert!(body1.contains(r#""draft_epoch":1"#));
+
+        maybe_promote_draft(&state, new_conv);
+        assert_eq!(
+            read_notes_data(&notes_dir, new_conv).unwrap().cards[0].text,
+            "Empty chat note"
+        );
+        assert!(!note_path_for(&notes_dir, DRAFT_CONV_ID).unwrap().exists());
+
+        // Delayed client save carrying old draft_epoch=1 must NOT recreate __draft__.json
+        let (st2, body2) = handle_post_notes(
+            &state,
+            br#"{"conversationId":"","draft":"","cards":[{"id":1,"text":"Empty chat note","pinned":false}],"next_id":2,"draft_epoch":1}"#,
+        );
+        assert_eq!(st2, 200);
+        assert!(body2.contains(r#""stale_draft":true"#));
+        assert!(body2.contains(r#""draft_epoch":2"#));
+        assert!(!note_path_for(&notes_dir, DRAFT_CONV_ID).unwrap().exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

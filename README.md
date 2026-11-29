@@ -36,12 +36,12 @@ Once a chat passes **150K–200K tokens**:
 
 ## What it does
 
-- **Live context meter & breakdown** — shows exact tokens in the current chat (`0–512K` scale with calm color zones), session delta (`+19 075 / session` or `-298 363 / session` right after compaction), and a hover breakdown on the main counter (`Tools`, `System`, `Replies`, `Summary`, `You`).
+- **Live context meter & breakdown** — shows exact tokens in the current chat (`0–512K` scale with calm color zones), session delta (`+19 075 / session` or `-298 363 / session` right after compaction), and a hover breakdown on the main counter (`Files & tools`, `System`, `Replies`, `Summary`, `You`).
 - **Model quota rings at a glance** — displays your **Gemini** and **Other** (Claude/GPT) weekly (`W`) and 5-hour (`5h`) limits right under the meter, highlighting the active chat's quota pool, with color-coded progress rings and `Resets in ...` tooltips updating live during active turns.
 - **1-click Compact & safe Undo** — compact anytime with **Compact now**, or revert an accidental compaction in one click with **Undo** without touching your files.
 - **Smart Auto-compact** — toggle **Auto-compact** and drag the blue threshold pin right on the meter (`10K–500K`). Remembered per chat and always waits until the model finishes its turn.
-- **Per-chat Notes** — fast card-based notes with automatic saving, **Pin to top**, drag-and-drop card reordering within pinned/unpinned groups, clean 5-line collapse when you click away, and automatic cleanup when you delete a chat in Antigravity.
-- **Instant Search (`Ctrl+F` / `Cmd+F`)** — search across up to 500 recent chats (including archived chats), your notes, and older messages hidden after compaction (`before compact`). Click any chat title in the results (`↗`) to jump straight into that conversation, or narrow search to the current chat with one click.
+- **Per-chat Notes** — fast card-based notes with automatic saving, auto-continuing bullet/numbered lists (`Enter` / `Shift+Enter`), **Pin to top**, drag-and-drop card reordering within pinned/unpinned groups, clean 5-line collapse when you click away, and automatic cleanup when you delete a chat in Antigravity.
+- **Instant Search (`Ctrl+F` / `Cmd+F`)** — search across up to 500 recent chats (including archived chats), your notes, and older messages hidden after compaction (`before compact`), or narrow search to the current chat with one click.
 - **Native feel, 100% local** — automatically matches your Antigravity light/dark theme and accent color. The Rust sidecar runs strictly on `127.0.0.1` with zero telemetry and zero external dependencies (the panel checks GitHub Releases once every 24 hours to notify you of new versions, sending zero user data).
 
 > **Good to know:** If you switch model families mid-chat (or after a prompt-cache expiry), tokenizers recount the history slightly differently, so `/ session` may briefly jump or dip on that turn before returning to normal.
@@ -51,10 +51,10 @@ Once a chat passes **150K–200K tokens**:
 ## Easy Installation (No Rust Required)
 
 1. Download the archive for your OS from **[Releases](https://github.com/izomondo/antimetro/releases)**:
-   - **Windows (x64):** `Antimetro-v1.5.0-Windows-x64.zip`
-   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.0-macOS-arm64.zip`
-   - **macOS (Intel):** `Antimetro-v1.5.0-macOS-x64.zip`
-   - **Linux (x64):** `Antimetro-v1.5.0-Linux-x64.tar.gz`
+   - **Windows (x64):** `Antimetro-v1.5.1-Windows-x64.zip`
+   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.1-macOS-arm64.zip`
+   - **macOS (Intel):** `Antimetro-v1.5.1-macOS-x64.zip`
+   - **Linux (x64):** `Antimetro-v1.5.1-Linux-x64.tar.gz`
 2. Unpack and run the installer:
    - **Windows:** Double-click **`Install.bat`** (if Windows SmartScreen asks, click *More info → Run anyway* — release binaries are unsigned and built publicly via GitHub Actions).
    - **macOS:** Double-click **`Install.command`** (if macOS asks, allow it in *System Settings → Privacy & Security*).
