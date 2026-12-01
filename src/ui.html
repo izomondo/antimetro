@@ -1742,7 +1742,7 @@
       <div class="about-collapsible-inner">
         <div class="about-card-box">
           <div class="about-head">
-            <span class="about-title">Antimetro v1.5.1</span>
+            <span class="about-title">Antimetro v1.5.2</span>
             <span class="about-author">by izomondo</span>
           </div>
           <div class="about-compat">Tested on Antigravity 2.36.0</div>
@@ -1835,7 +1835,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
-  const APP_VERSION = "1.5.1";
+  const APP_VERSION = "1.5.2";
   const UPDATE_CHECK_INTERVAL_SEC = 86400;
   const GITHUB_LATEST_API = "https://api.github.com/repos/izomondo/antimetro/releases/latest";
   const GITHUB_RELEASES_URL = "https://github.com/izomondo/antimetro/releases/latest";
@@ -1910,7 +1910,7 @@
       seq: 0,
       savedSeq: 0,
       timer: null,
-      loadingConv: "",
+      loadGen: 0,
       expandedCardId: null,
       draftEpoch: null,
     },
@@ -2052,18 +2052,41 @@
   const convKey = (conv) => conv || DRAFT_KEY;
 
   const apiFetch = (url, options = {}) => {
+    const useTimeout = !options.signal && !options.keepalive && typeof AbortController === "function";
+    const aborter = useTimeout ? new AbortController() : null;
+    const timeoutMs = options.timeoutMs > 0 ? options.timeoutMs : 15000;
+    const timer = aborter ? setTimeout(() => {
+      try { aborter.abort(); } catch (_) {}
+    }, timeoutMs) : null;
+    const reqOpts = { ...options };
+    delete reqOpts.timeoutMs;
+    if (aborter) {
+      reqOpts.signal = aborter.signal;
+    }
+    const clearTimer = () => {
+      if (timer) clearTimeout(timer);
+    };
+
+    let req;
     if (window.sidecar && typeof window.sidecar.fetch === "function") {
-      return window.sidecar.fetch(url, options);
+      req = window.sidecar.fetch(url, reqOpts);
+    } else {
+      const headers = new Headers(options.headers || {});
+      if (options.method && options.method !== "GET") {
+        headers.set("Content-Type", "application/json");
+      }
+      const tok = params.get("token");
+      if (tok) {
+        headers.set("X-Sidecar-Token", tok);
+      }
+      req = fetch(url, { ...reqOpts, headers });
     }
-    const headers = new Headers(options.headers || {});
-    if (options.method && options.method !== "GET") {
-      headers.set("Content-Type", "application/json");
-    }
-    const tok = params.get("token");
-    if (tok) {
-      headers.set("X-Sidecar-Token", tok);
-    }
-    return fetch(url, { ...options, headers });
+    return timer
+      ? Promise.resolve(req).then(
+          (res) => { clearTimer(); return res; },
+          (err) => { clearTimer(); throw err; }
+        )
+      : req;
   };
 
   /* Antigravity-style Pill Tooltip */
@@ -2766,6 +2789,21 @@
     const conv = currentConv();
     const btn = $("undo-compact-btn");
     if (!conv || btn.disabled) return;
+    const resetUndoBtnOnSwitch = () => {
+      state.undoInFlight = false;
+      btn.classList.remove("is-working", "spinning", "is-err");
+      btn.disabled = false;
+      const d = state.lastData;
+      const canUndo = Boolean(
+        d &&
+        d.status === "ok" &&
+        d.undo_step_index !== null &&
+        d.undo_step_index !== undefined &&
+        !d.is_busy &&
+        !d.compact_in_flight
+      );
+      btn.classList.toggle("visible", canUndo);
+    };
     preloadNativeDoneSound();
     clearUndoDone();
     state.undoInFlight = true;
@@ -2778,6 +2816,10 @@
         body: JSON.stringify({ conversationId: conv }),
       });
       const data = await res.json();
+      if (currentConv() !== conv) {
+        resetUndoBtnOnSwitch();
+        return;
+      }
       if (!res.ok || !data.ok) {
         state.undoInFlight = false;
         btn.classList.remove("is-working", "spinning");
@@ -2794,9 +2836,28 @@
       state.firedForStep = -1;
       state.firedForCheckpoint = -1;
       cancelPendingAuto();
-      await poll();
-      if (state.lastData && typeof state.lastData.step_index === "number") {
-        state.baselineStep = state.lastData.step_index;
+      state.pollGen += 1;
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      if (data.context && !data.context.unchanged) {
+        if (typeof data.context.step_index === "number") {
+          state.baselineStep = data.context.step_index;
+        }
+        state.etag = data.context.etag || "";
+        render(data.context);
+        const delay = document.hidden ? 4000 : (state.lastData && state.lastData.is_busy ? 600 : 1200);
+        state.timer = setTimeout(poll, delay);
+      } else {
+        await poll();
+        if (currentConv() !== conv) {
+          resetUndoBtnOnSwitch();
+          return;
+        }
+        if (state.lastData && typeof state.lastData.step_index === "number") {
+          state.baselineStep = state.lastData.step_index;
+        }
       }
       state.undoInFlight = false;
       if (state.btnTimer) {
@@ -2807,6 +2868,10 @@
         playNativeDoneSound(data.sound_volume);
       }
     } catch (e) {
+      if (currentConv() !== conv) {
+        resetUndoBtnOnSwitch();
+        return;
+      }
       state.undoInFlight = false;
       btn.classList.remove("is-working", "spinning");
       btn.classList.add("is-err");
@@ -2884,7 +2949,7 @@
       return;
     }
 
-    if (d.is_busy || d.just_compressed || d.compact_in_flight || state.compactPending || state.compactingActive) {
+    if (d.is_busy || d.just_compressed || d.compact_in_flight || state.compactPending || state.compactingActive || state.undoInFlight) {
       cancelPendingAuto();
       return;
     }
@@ -3416,8 +3481,9 @@
     }, 295);
   }
 
-  function scheduleNoteSave(cardId) {
-    const key = convKey(currentConv());
+  function scheduleNoteSave(cardId, expectedConvKey) {
+    if (expectedConvKey && state.notes.conv !== expectedConvKey) return;
+    const key = state.notes.conv || convKey(currentConv());
     state.notes.conv = key;
     state.notes.dirty = true;
     state.notes.seq += 1;
@@ -3561,6 +3627,7 @@
 
   function collapseNoteCard(cardEl) {
     if (!cardEl || !cardEl.classList.contains("expanded")) return;
+    if (cardEl._convKey && state.notes.conv !== cardEl._convKey) return;
     const editor = cardEl.querySelector(".block-editor");
     const cardId = Number(cardEl.dataset.cardId);
     const card = state.notes.cards.find((c) => c.id === cardId);
@@ -3586,7 +3653,8 @@
       state.notes.errorCardIds.delete(cardId);
       state.notes.expandedCardId = null;
       renderWorkspace();
-      const key = convKey(currentConv());
+      const key = cardEl._convKey || state.notes.conv;
+      if (!key) return;
       state.notes.conv = key;
       state.notes.seq += 1;
       state.notes.dirty = false;
@@ -3682,11 +3750,12 @@
     state.notes.cards = pinned.concat(rest);
   }
 
-  function buildNoteBlockElement(card, solo) {
+  function buildNoteBlockElement(card, solo, boundConvKey) {
     const el = document.createElement("div");
     el.className = "note-block" + (card.pinned ? " pinned" : "") + (solo ? " expanded is-solo" : "") + (solo && !card.text ? " is-solo-empty" : "");
     el.tabIndex = -1;
     el.dataset.cardId = String(card.id);
+    el._convKey = boundConvKey;
 
     const head = document.createElement("div");
     head.className = "block-head";
@@ -3728,6 +3797,7 @@
     pinBtn.disabled = Boolean(solo && !card.text.trim());
     pinBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (state.notes.conv !== boundConvKey) return;
       if (card.id > 0) {
         togglePinNoteCard(card.id);
       }
@@ -3776,6 +3846,7 @@
 
     okBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (state.notes.conv !== boundConvKey) return;
       deleteNoteCard(card.id);
     });
 
@@ -3789,6 +3860,7 @@
     dragHandle.setAttribute("aria-hidden", "true");
     dragHandle.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || !el.classList.contains("can-drag")) return;
+      if (state.notes.conv !== boundConvKey) return;
       e.stopPropagation();
       startNoteCardDrag(e, el, card);
     });
@@ -3813,6 +3885,7 @@
     });
 
     editor.addEventListener("keydown", (e) => {
+      if (state.notes.conv !== boundConvKey) return;
       if (
         e.key !== "Enter" ||
         e.ctrlKey ||
@@ -3888,6 +3961,7 @@
     });
 
     editor.addEventListener("input", () => {
+      if (state.notes.conv !== boundConvKey) return;
       const val = editor.value;
       if (solo && card.id === 0) {
         if (val.length > 0) {
@@ -3901,7 +3975,7 @@
           copyBtn.tabIndex = el.classList.contains("is-editing") ? 0 : -1;
           pinBtn.disabled = !val.trim();
           syncNotesActions();
-          scheduleNoteSave(card.id);
+          scheduleNoteSave(card.id, boundConvKey);
         }
       } else {
         card.text = val;
@@ -3922,12 +3996,13 @@
         }
         syncScrollRail($("ws-viewport"), false);
         if (card.id > 0) {
-          scheduleNoteSave(card.id);
+          scheduleNoteSave(card.id, boundConvKey);
         }
       }
     });
 
     editor.addEventListener("focus", () => {
+      if (state.notes.conv !== boundConvKey) return;
       el.classList.add("is-editing");
       copyBtn.tabIndex = copyBtn.disabled ? -1 : 0;
     });
@@ -3936,6 +4011,7 @@
       if (el._reordering) return;
       el.classList.remove("is-editing");
       copyBtn.tabIndex = -1;
+      if (state.notes.conv !== boundConvKey) return;
       if (el.classList.contains("is-solo") && !card.text.trim() && card.id > 0) {
         const hadSaved = state.notes.savedSeq > 0 || state.notes.dirty;
         state.notes.cards = state.notes.cards.filter((c) => c.id !== card.id);
@@ -3957,12 +4033,10 @@
           state.notes.timer = null;
         }
         if (hadSaved) {
-          const key = convKey(currentConv());
-          state.notes.conv = key;
           state.notes.seq += 1;
           state.notes.dirty = false;
           setNoteDot(false, "");
-          saveNotesFor(key, currentNotesSnapshot(), state.notes.seq, false);
+          saveNotesFor(boundConvKey, currentNotesSnapshot(), state.notes.seq, false);
         } else {
           state.notes.dirty = false;
           setNoteDot(false, "");
@@ -3974,6 +4048,7 @@
     });
 
     el.addEventListener("click", (e) => {
+      if (state.notes.conv !== boundConvKey) return;
       if (el._suppressClickUntil && Date.now() < el._suppressClickUntil) return;
       if (e.target.closest(".notes-action, .del-confirm-wrap, .note-drag-handle")) return;
       if (el.classList.contains("is-solo")) {
@@ -4050,6 +4125,7 @@
   function startNoteCardDrag(downEvent, el, card) {
     const vp = $("ws-viewport");
     if (!vp) return;
+    const boundKey = el._convKey || state.notes.conv;
     const pointerId = downEvent.pointerId;
     const drag = {
       startY: downEvent.clientY,
@@ -4189,18 +4265,16 @@
         }, 180);
       }
 
-      if (drag.moved) {
+      if (drag.moved && boundKey && state.notes.conv === boundKey) {
         if (state.notes.timer) {
           clearTimeout(state.notes.timer);
           state.notes.timer = null;
         }
-        const key = convKey(currentConv());
-        state.notes.conv = key;
         state.notes.seq += 1;
         state.notes.dirty = false;
         setNoteDot(false, "");
         syncScrollRail(vp, false);
-        saveNotesFor(key, currentNotesSnapshot(), state.notes.seq, false);
+        saveNotesFor(boundKey, currentNotesSnapshot(), state.notes.seq, false);
       }
     };
 
@@ -4237,9 +4311,10 @@
     const vp = $("ws-viewport");
     vp.innerHTML = "";
     state.notes.expandedCardId = null;
+    const boundKey = state.notes.conv || convKey(currentConv());
     if (state.notes.cards.length === 0) {
       const soloCard = { id: 0, text: "", pinned: false };
-      const el = buildNoteBlockElement(soloCard, true);
+      const el = buildNoteBlockElement(soloCard, true, boundKey);
       vp.appendChild(el);
       syncCardSaveDots();
       syncNoteDragHandles();
@@ -4247,7 +4322,7 @@
       return;
     }
     for (const card of state.notes.cards) {
-      const el = buildNoteBlockElement(card, false);
+      const el = buildNoteBlockElement(card, false, boundKey);
       vp.appendChild(el);
       const editor = el.querySelector(".block-editor");
       const { full, target } = applyAutoGrowHeight(editor, 22, NOTES_COLLAPSED_PX);
@@ -4440,8 +4515,8 @@
       }
     }
 
-    const key = convKey(currentConv());
-    state.notes.conv = key;
+    const key = state.notes.conv;
+    if (!key) return;
     state.notes.seq += 1;
     state.notes.dirty = false;
     setNoteDot(false, "");
@@ -4451,6 +4526,8 @@
   }
 
   function deleteNoteCard(cardId) {
+    const boundKey = state.notes.conv;
+    if (!boundKey) return;
     if (state.notes.timer) {
       clearTimeout(state.notes.timer);
       state.notes.timer = null;
@@ -4462,13 +4539,11 @@
       state.notes.expandedCardId = null;
     }
 
-    const key = convKey(currentConv());
-    state.notes.conv = key;
     state.notes.seq += 1;
     state.notes.dirty = false;
     setNoteDot(false, "");
     syncNotesActions();
-    saveNotesFor(key, currentNotesSnapshot(), state.notes.seq, false);
+    saveNotesFor(boundKey, currentNotesSnapshot(), state.notes.seq, false);
 
     const vp = $("ws-viewport");
     const targetEl = !isSearching() && vp
@@ -4487,7 +4562,7 @@
     syncNoteDragHandles();
 
     setTimeout(() => {
-      if (!targetEl.isConnected || isSearching()) return;
+      if (!targetEl.isConnected || isSearching() || state.notes.conv !== boundKey) return;
       if (state.notes.cards.length === 0) {
         renderNoteCards();
         return;
@@ -4542,6 +4617,7 @@
     const key = convKey(conv);
     if (state.notes.conv === key) return;
 
+    const myLoadGen = ++state.notes.loadGen;
     if (state.notes.timer) {
       clearTimeout(state.notes.timer);
       state.notes.timer = null;
@@ -4563,7 +4639,6 @@
 
     renderWorkspace();
     syncNotesActions();
-    state.notes.loadingConv = key;
 
     let promotedStaleDraft = false;
     if (hadDirtyPrev && prevKey && prevSnap) {
@@ -4572,6 +4647,7 @@
         promotedStaleDraft = true;
         await saveNotesFor(key, prevSnap, 0, false);
       }
+      if (state.notes.conv !== key || state.notes.loadGen !== myLoadGen) return;
     }
 
     try {
@@ -4579,6 +4655,7 @@
       const res = await apiFetch("/api/notes?" + q.toString(), { method: "GET" });
       if (!res.ok) return;
       const data = await res.json();
+      if (state.notes.conv !== key || state.notes.loadGen !== myLoadGen) return;
       const serverEpoch = Number.isFinite(Number(data.draft_epoch)) ? Number(data.draft_epoch) : null;
       if (serverEpoch !== null) {
         const epochAdvanced = prevDraftEpoch !== null && serverEpoch > prevDraftEpoch;
@@ -4587,7 +4664,7 @@
           broadcastDraftEvent({ type: "draft-promoted", epoch: state.notes.draftEpoch });
         }
       }
-      if (state.notes.conv === key && !state.notes.dirty && state.notes.seq === 0) {
+      if (state.notes.conv === key && state.notes.loadGen === myLoadGen && !state.notes.dirty && state.notes.seq === 0) {
         state.notes.cards = Array.isArray(data.cards)
           ? data.cards
               .map((c) => ({
@@ -4603,10 +4680,6 @@
         syncNotesActions();
       }
     } catch (_) {
-    } finally {
-      if (state.notes.loadingConv === key) {
-        state.notes.loadingConv = "";
-      }
     }
   }
 
@@ -4799,6 +4872,40 @@
       .filter(Boolean);
   }
 
+  const MAX_HIGHLIGHT_MARKS = 200;
+
+  function buildLowerSearchView(text) {
+    const fastLower = text.toLowerCase();
+    if (fastLower.length === text.length) {
+      return { lower: fastLower, mapStart: null, mapEnd: null };
+    }
+    const mapStart = [];
+    const mapEnd = [];
+    let fallbackLower = "";
+    for (let i = 0; i < text.length; ) {
+      const cp = text.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      const lc = text.slice(i, i + step).toLowerCase();
+      for (let k = 0; k < lc.length; k++) {
+        mapStart.push(i);
+        mapEnd.push(i + step);
+      }
+      fallbackLower += lc;
+      i += step;
+    }
+    return {
+      lower: mapStart.length === fastLower.length ? fastLower : fallbackLower,
+      mapStart,
+      mapEnd,
+    };
+  }
+
+  function mapLowerRange(view, start, end) {
+    if (!view.mapStart || start >= end) return [start, end];
+    const last = Math.min(view.mapEnd.length - 1, end - 1);
+    return [view.mapStart[start], view.mapEnd[last]];
+  }
+
   function findFocusMatchRange(lowerText, terms) {
     if (!lowerText || !terms.length) return null;
     if (terms.length === 1) {
@@ -4824,11 +4931,11 @@
     for (const t of uniq) {
       const list = [];
       let pos = 0;
-      while (pos < lowerText.length && list.length < 64) {
+      while (pos < lowerText.length && list.length < 512) {
         const idx = lowerText.indexOf(t, pos);
         if (idx < 0) break;
         list.push([idx, idx + t.length]);
-        pos = idx + t.length;
+        pos = idx + Math.max(1, t.length);
       }
       if (list.length === 0) return null;
       occs.push(list);
@@ -4864,19 +4971,23 @@
     if (!text) return "";
     const terms = parseQueryTerms(query);
     if (terms.length === 0) return escapeHtml(text);
-    const lowerText = text.toLowerCase();
-    if (lowerText.length !== text.length) {
-      return escapeHtml(text);
+    const uniqTerms = [];
+    for (const t of terms) {
+      if (!uniqTerms.includes(t)) uniqTerms.push(t);
     }
+    const view = buildLowerSearchView(text);
+    const lowerText = view.lower;
 
     const ranges = [];
-    for (const term of terms) {
+    for (const term of uniqTerms) {
       let pos = 0;
-      while (pos < lowerText.length) {
+      let count = 0;
+      while (pos < lowerText.length && count < 1000) {
         const idx = lowerText.indexOf(term, pos);
         if (idx < 0) break;
         ranges.push([idx, idx + term.length]);
-        pos = idx + term.length;
+        pos = idx + Math.max(1, term.length);
+        count++;
       }
     }
     if (ranges.length === 0) return escapeHtml(text);
@@ -4896,15 +5007,40 @@
     const focus = findFocusMatchRange(lowerText, terms);
     const focusStart = focus ? focus[0] : merged[0][0];
     const focusEnd = focus ? focus[1] : merged[0][1];
+
+    let visible = merged;
+    if (merged.length > MAX_HIGHLIGHT_MARKS) {
+      let focusIdx = merged.findIndex(([s, e]) => e > focusStart && s < focusEnd);
+      if (focusIdx < 0) focusIdx = 0;
+      let sliceStart = Math.max(0, focusIdx - Math.floor(MAX_HIGHLIGHT_MARKS / 2));
+      let sliceEnd = sliceStart + MAX_HIGHLIGHT_MARKS;
+      if (sliceEnd > merged.length) {
+        sliceEnd = merged.length;
+        sliceStart = Math.max(0, sliceEnd - MAX_HIGHLIGHT_MARKS);
+      }
+      visible = merged.slice(sliceStart, sliceEnd);
+    }
+
+    const origRanges = [];
+    for (const [s, e] of visible) {
+      const [os, oe] = mapLowerRange(view, s, e);
+      if (origRanges.length > 0 && os <= origRanges[origRanges.length - 1][1]) {
+        const prev = origRanges[origRanges.length - 1];
+        if (oe > prev[1]) prev[1] = oe;
+      } else {
+        origRanges.push([os, oe]);
+      }
+    }
+    const [focusOrigStart, focusOrigEnd] = mapLowerRange(view, focusStart, focusEnd);
     let markedFocus = false;
 
     let out = "";
     let cursor = 0;
-    for (const [start, end] of merged) {
+    for (const [start, end] of origRanges) {
       if (start > cursor) {
         out += escapeHtml(text.slice(cursor, start));
       }
-      const isFocus = !markedFocus && end > focusStart && start < focusEnd;
+      const isFocus = !markedFocus && end > focusOrigStart && start < focusOrigEnd;
       if (isFocus) markedFocus = true;
       out += (isFocus ? '<mark class="is-focus">' : "<mark>") + escapeHtml(text.slice(start, end)) + "</mark>";
       cursor = end;
@@ -5023,12 +5159,14 @@
     for (const card of state.notes.cards) {
       const txt = (card.text || "").trim();
       if (!txt) continue;
-      const lower = txt.toLowerCase();
+      const view = buildLowerSearchView(txt);
+      const lower = view.lower;
       if (!terms.every((t) => lower.includes(t))) continue;
       const focus = findFocusMatchRange(lower, terms);
       if (!focus) continue;
       const [mStart, mFirstEnd, mWinEnd] = focus;
       const winEnd = mWinEnd !== undefined ? mWinEnd : mFirstEnd;
+      const [origStart, origWinEnd] = mapLowerRange(view, mStart, winEnd);
       let rank = 2;
       if (terms.length === 1 || lower.indexOf(terms.join(" ")) >= 0) {
         rank = 0;
@@ -5046,7 +5184,7 @@
         archived: false,
         rank,
         pinned: Boolean(card.pinned),
-        snippet: buildLocalSnippet(txt, mStart, winEnd),
+        snippet: buildLocalSnippet(txt, origStart, origWinEnd),
         text: txt,
       });
     }

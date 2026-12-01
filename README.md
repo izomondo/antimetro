@@ -51,10 +51,10 @@ Once a chat passes **150K–200K tokens**:
 ## Easy Installation (No Rust Required)
 
 1. Download the archive for your OS from **[Releases](https://github.com/izomondo/antimetro/releases)**:
-   - **Windows (x64):** `Antimetro-v1.5.1-Windows-x64.zip`
-   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.1-macOS-arm64.zip`
-   - **macOS (Intel):** `Antimetro-v1.5.1-macOS-x64.zip`
-   - **Linux (x64):** `Antimetro-v1.5.1-Linux-x64.tar.gz`
+   - **Windows (x64):** `Antimetro-v1.5.2-Windows-x64.zip`
+   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.2-macOS-arm64.zip`
+   - **macOS (Intel):** `Antimetro-v1.5.2-macOS-x64.zip`
+   - **Linux (x64):** `Antimetro-v1.5.2-Linux-x64.tar.gz`
 2. Unpack and run the installer:
    - **Windows:** Double-click **`Install.bat`** (if Windows SmartScreen asks, click *More info → Run anyway* — release binaries are unsigned and built publicly via GitHub Actions).
    - **macOS:** Double-click **`Install.command`** (if macOS asks, allow it in *System Settings → Privacy & Security*).

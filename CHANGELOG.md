@@ -4,6 +4,28 @@ Track new features, improvements, and bug fixes in **Antimetro** for Google Anti
 
 ---
 
+## v1.5.2
+
+**December 1, 2026**
+
+### Conversation-Bound Notes Safety, Unicode Search Highlighting, Atomic Undo Sync, and Concurrency Hardening
+
+This maintenance release hardens **Notes** against rapid conversation-switching races, fixes **Search** highlighting and snippet slicing for case-changing Unicode characters, eliminates DOM stutter when highlighting frequent short terms in large messages, makes post-compaction **Undo** state updates atomic, deduplicates concurrent Language Server live-status polls, and adds default request timeouts across UI API calls. It includes **2 improvements** and **4 fixes**.
+
+### Improvements (2)
+
+- **Single-flight Language Server status refresh & `apiFetch` timeout:** Concurrent context polls across open chat tabs now share a single `GetAllCascadeTrajectories` refresh instead of issuing duplicate requests, and UI API calls without a custom signal now enforce a 15-second timeout so transient sidecar restarts never leave action spinners stuck.
+- **Cleaner license policy (`deny.toml`):** Trimmed unused external license entries from `deny.toml` to match Antimetro's zero-crate `Apache-2.0` dependency tree with zero warnings.
+
+### Fixes (4)
+
+- **Protected Notes against rapid conversation-switch races:** Note cards and editor events (`input`, `blur`, `click`, `Pin`, `Delete`, drag reorder) now bind strictly to the conversation they were rendered for, preventing a detached or blurred starter card (`is-solo`) from overwriting or clearing another chat's notes during fast chat switches.
+- **Full Unicode support in Search highlighting & note snippets:** Replaced the length-mismatch bailout in `highlightHtml` and `searchLocalNotes` with exact UTF-16 character index mapping, keeping `<mark>` highlights, auto-centering, and snippet offsets accurate even when characters like `İ` change length under `toLowerCase()`.
+- **Eliminated Search expand stutter on frequent short words:** Raised multi-term closest-window accuracy (`512` hits per term) and capped rendered `<mark>` nodes per card at `200` centered around the focused match so expanding long logs stays smooth.
+- **Atomic post-Undo context sync:** `POST /api/undo-compact` now returns the refreshed post-revert context snapshot directly, updating `step_index` and `baselineStep` atomically without racing concurrent background `poll()` cycles.
+
+---
+
 ## v1.5.1
 
 **November 29, 2026**

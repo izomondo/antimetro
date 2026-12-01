@@ -432,6 +432,7 @@ struct AppState {
     scans: Arc<Mutex<HashMap<String, ChatScanState>>>,
     chat_titles: Arc<Mutex<(u64, HashMap<String, String>)>>,
     ls_live: Arc<Mutex<LsLiveCache>>,
+    ls_live_fetch_lock: Arc<Mutex<()>>,
     quota_cache: Arc<Mutex<QuotaCache>>,
     last_prune_at: Arc<Mutex<Option<Instant>>>,
     search_gen: Arc<AtomicUsize>,
@@ -528,6 +529,7 @@ fn main() {
         scans: Arc::new(Mutex::new(HashMap::new())),
         chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
         ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+        ls_live_fetch_lock: Arc::new(Mutex::new(())),
         quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
         last_prune_at: Arc::new(Mutex::new(None)),
         search_gen: Arc::new(AtomicUsize::new(0)),
@@ -1868,10 +1870,11 @@ fn handle_post_undo_compact(state: &AppState, body: &[u8]) -> (u16, String) {
                 guard.remove(&conv);
             }
             let (play_sound, sound_volume) = read_native_sound_settings(&state.app_data);
+            let context_json = build_context_json(state, &conv, "");
             (
                 200,
                 format!(
-                    r#"{{"ok":true,"play_sound":{play_sound},"sound_volume":{sound_volume}}}"#
+                    r#"{{"ok":true,"play_sound":{play_sound},"sound_volume":{sound_volume},"context":{context_json}}}"#
                 ),
             )
         }
@@ -2259,6 +2262,23 @@ fn parse_bg_tasks_convs_json(b: &[u8]) -> Vec<String> {
     convs
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached_ls_live_status(state: &AppState, conv: &str) -> Option<LsLiveConvStatus> {
+    let guard = lock_unpoisoned(&state.ls_live);
+    let ts = guard.fetched_at?;
+    if ts.elapsed() >= Duration::from_millis(350) {
+        return None;
+    }
+    Some(LsLiveConvStatus {
+        known: guard.running_convs.contains_key(conv),
+        is_running: guard.running_convs.get(conv).copied().unwrap_or(false),
+        has_bg_task: guard.bg_convs.iter().any(|c| c == conv),
+    })
+}
+
 fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
     if is_draft_conv(conv) || !is_valid_conv_id(conv) {
         return LsLiveConvStatus::default();
@@ -2267,40 +2287,38 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
         return LsLiveConvStatus::default();
     };
 
-    if let Ok(guard) = state.ls_live.lock() {
-        if let Some(ts) = guard.fetched_at {
-            if ts.elapsed() < Duration::from_millis(350) {
-                let known = guard.running_convs.contains_key(conv);
-                let is_running = guard.running_convs.get(conv).copied().unwrap_or(false);
-                let has_bg_task = guard.bg_convs.iter().any(|c| c == conv);
-                return LsLiveConvStatus {
-                    known,
-                    is_running,
-                    has_bg_task,
-                };
-            }
-        }
+    if let Some(cached) = cached_ls_live_status(state, conv) {
+        return cached;
     }
 
-    let Ok((st_all, all_bytes)) = post_ls_json_bytes(
+    // Serialize LS refreshes so concurrent tabs share a single trajectory fetch
+    let fetch_guard = lock_unpoisoned(&state.ls_live_fetch_lock);
+    if let Some(cached) = cached_ls_live_status(state, conv) {
+        return cached;
+    }
+
+    let all_bytes = match post_ls_json_bytes(
         host_port,
         csrf,
         "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories",
         "{}",
         Duration::from_millis(700),
         8 * 1024 * 1024,
-    ) else {
-        return LsLiveConvStatus::default();
+    ) {
+        Ok((st_all, bytes)) if (200..=299).contains(&st_all) && !bytes.is_empty() => bytes,
+        _ => {
+            let mut guard = lock_unpoisoned(&state.ls_live);
+            guard.fetched_at = Some(Instant::now());
+            guard.running_convs.clear();
+            guard.bg_convs.clear();
+            return LsLiveConvStatus::default();
+        }
     };
-    if !(200..=299).contains(&st_all) || all_bytes.is_empty() {
-        return LsLiveConvStatus::default();
-    }
     let (titles, running_convs) = parse_trajectories_live_json(&all_bytes);
     if !titles.is_empty() {
-        if let Ok(mut guard) = state.chat_titles.lock() {
-            guard.0 = unix_now_secs();
-            guard.1 = titles;
-        }
+        let mut guard = lock_unpoisoned(&state.chat_titles);
+        guard.0 = unix_now_secs();
+        guard.1 = titles;
     }
 
     let bg_convs = match post_ls_json_bytes(
@@ -2321,14 +2339,24 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
     let is_running = running_convs.get(conv).copied().unwrap_or(false);
     let has_bg_task = bg_convs.iter().any(|c| c == conv);
 
-    if !running_convs.is_empty() {
-        maybe_prune_deleted_chats(state, conv, &running_convs);
-    }
+    // Clone the trajectory map at most once per 10-minute prune cycle, then release
+    // ls_live_fetch_lock before running disk/settings cleanup.
+    let prune_snapshot = if !running_convs.is_empty() && claim_prune_slot(state) {
+        Some(running_convs.clone())
+    } else {
+        None
+    };
 
-    if let Ok(mut guard) = state.ls_live.lock() {
+    {
+        let mut guard = lock_unpoisoned(&state.ls_live);
         guard.fetched_at = Some(Instant::now());
         guard.running_convs = running_convs;
         guard.bg_convs = bg_convs;
+    }
+    drop(fetch_guard);
+
+    if let Some(live_convs) = prune_snapshot {
+        let _ = prune_deleted_chats(state, conv, &live_convs, Duration::from_secs(60));
     }
 
     LsLiveConvStatus {
@@ -2663,28 +2691,15 @@ fn handle_get_quota(state: &AppState, force: bool) -> String {
     json
 }
 
-fn maybe_prune_deleted_chats(
-    state: &AppState,
-    active_conv: &str,
-    live_convs: &HashMap<String, bool>,
-) {
-    if live_convs.is_empty() {
-        return;
+fn claim_prune_slot(state: &AppState) -> bool {
+    let mut guard = lock_unpoisoned(&state.last_prune_at);
+    match *guard {
+        Some(ts) if ts.elapsed() < Duration::from_secs(600) => false,
+        _ => {
+            *guard = Some(Instant::now());
+            true
+        }
     }
-    let should_run = match state.last_prune_at.lock() {
-        Ok(mut guard) => match *guard {
-            Some(ts) if ts.elapsed() < Duration::from_secs(600) => false,
-            _ => {
-                *guard = Some(Instant::now());
-                true
-            }
-        },
-        Err(_) => false,
-    };
-    if !should_run {
-        return;
-    }
-    let _ = prune_deleted_chats(state, active_conv, live_convs, Duration::from_secs(60));
 }
 
 fn prune_deleted_chats(
@@ -5243,6 +5258,7 @@ mod tests {
             scans: Arc::new(Mutex::new(HashMap::new())),
             chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
@@ -5321,6 +5337,7 @@ mod tests {
             scans: Arc::new(Mutex::new(HashMap::new())),
             chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
@@ -5519,6 +5536,7 @@ mod tests {
             scans: Arc::new(Mutex::new(HashMap::new())),
             chat_titles: Arc::new(Mutex::new((unix_now_secs(), titles.clone()))),
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
@@ -5718,6 +5736,7 @@ mod tests {
             scans: Arc::new(Mutex::new(HashMap::new())),
             chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
@@ -5778,6 +5797,7 @@ mod tests {
             scans: Arc::new(Mutex::new(HashMap::new())),
             chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
@@ -5890,6 +5910,7 @@ mod tests {
             scans: Arc::new(Mutex::new(HashMap::new())),
             chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
@@ -5921,6 +5942,197 @@ mod tests {
         assert!(body2.contains(r#""draft_epoch":2"#));
         assert!(!note_path_for(&notes_dir, DRAFT_CONV_ID).unwrap().exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ls_live_fetch_lock_deduplicates_concurrent_refreshes() {
+        use std::io::{Read, Write};
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let traj_hits = Arc::new(AtomicUsize::new(0));
+        let traj_hits_srv = Arc::clone(&traj_hits);
+
+        let srv = thread::spawn(move || {
+            for stream in listener.incoming().take(4).flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("GetAllCascadeTrajectories") {
+                    traj_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(60));
+                    r#"{"trajectorySummaries":{"44444444-4444-4444-4444-444444444444":{"summary":"Live","status":"CASCADE_RUN_STATUS_IDLE"}}}"#
+                } else {
+                    r#"{"tasks":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                if traj_hits_srv.load(Ordering::SeqCst) >= 1 && req.contains("ListBackgroundTasks") {
+                    break;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("antimetro_test_lslive_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(AppState {
+            app_data: dir.clone(),
+            notes_dir: dir.join("notes"),
+            token: None,
+            default_conv: None,
+            ls_address: Some(format!("127.0.0.1:{}", addr.port())),
+            csrf_token: Some("test-csrf".to_string()),
+            preload_js: String::new(),
+            settings: Arc::new(Mutex::new(SettingsStore {
+                chats: HashMap::new(),
+                chat_order: Vec::new(),
+                draft: Settings::default(),
+                draft_updated_at: 0,
+                draft_epoch: 1,
+                has_pending_draft: false,
+                cutoffs: HashMap::new(),
+                cutoff_order: Vec::new(),
+                update_checked_at: 0,
+                latest_version: String::new(),
+                rev: 1,
+                path: dir.join("settings.json"),
+            })),
+            notes_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            scans: Arc::new(Mutex::new(HashMap::new())),
+            chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
+            ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
+            quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            last_prune_at: Arc::new(Mutex::new(None)),
+            search_gen: Arc::new(AtomicUsize::new(0)),
+            done_sound_mp3: Arc::new(OnceLock::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let conv = "44444444-4444-4444-4444-444444444444";
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let st = Arc::clone(&state);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                resolve_ls_live_status(&st, conv)
+            }));
+        }
+        for h in handles {
+            let status = h.join().unwrap();
+            assert!(status.known);
+            assert!(!status.is_running);
+        }
+        assert_eq!(traj_hits.load(Ordering::SeqCst), 1);
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_post_undo_compact_returns_reverted_context_snapshot() {
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            for stream in listener.incoming().take(4).flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("GetAllCascadeTrajectories") {
+                    r#"{"trajectorySummaries":{"55555555-5555-5555-5555-555555555555":{"summary":"Undo test","status":"CASCADE_RUN_STATUS_IDLE"}}}"#
+                } else if req.contains("ListBackgroundTasks") {
+                    r#"{"tasks":[]}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                if req.contains("RevertToCascadeStep") {
+                    break;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("antimetro_test_undo_ctx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = "55555555-5555-5555-5555-555555555555";
+        let t_path = transcript_path(&dir, conv);
+        fs::create_dir_all(t_path.parent().unwrap()).unwrap();
+        let lines = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-20T10:00:00Z","content":"hi"}"#, "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T10:00:05Z","input_tokens":5000,"cache_read_tokens":200000,"content":"ok"}"#, "\n",
+            r#"{"step_index":2,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-20T10:01:00Z","content":"/compact"}"#, "\n",
+            r#"{"step_index":3,"type":"CHECKPOINT","status":"DONE","created_at":"2026-11-20T10:01:05Z","output_tokens":4200}"#, "\n"
+        );
+        fs::write(&t_path, lines).unwrap();
+
+        let state = AppState {
+            app_data: dir.clone(),
+            notes_dir: dir.join("notes"),
+            token: None,
+            default_conv: None,
+            ls_address: Some(format!("127.0.0.1:{}", addr.port())),
+            csrf_token: Some("test-csrf".to_string()),
+            preload_js: String::new(),
+            settings: Arc::new(Mutex::new(SettingsStore {
+                chats: HashMap::new(),
+                chat_order: Vec::new(),
+                draft: Settings::default(),
+                draft_updated_at: 0,
+                draft_epoch: 1,
+                has_pending_draft: false,
+                cutoffs: HashMap::new(),
+                cutoff_order: Vec::new(),
+                update_checked_at: 0,
+                latest_version: String::new(),
+                rev: 1,
+                path: dir.join("settings.json"),
+            })),
+            notes_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            scans: Arc::new(Mutex::new(HashMap::new())),
+            chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
+            ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
+            quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            last_prune_at: Arc::new(Mutex::new(None)),
+            search_gen: Arc::new(AtomicUsize::new(0)),
+            done_sound_mp3: Arc::new(OnceLock::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let body = format!(r#"{{"conversationId":"{conv}"}}"#);
+        let (status, resp) = handle_post_undo_compact(&state, body.as_bytes());
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""ok":true"#));
+        assert!(resp.contains(r#""context":{"status":"ok""#));
+        assert!(resp.contains(r#""step_index":1"#));
+        assert!(resp.contains(r#""context_tokens":205000"#));
+        assert!(resp.contains(r#""checkpoint_count":0"#));
+        assert!(resp.contains(r#""undo_step_index":null"#));
+
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }
