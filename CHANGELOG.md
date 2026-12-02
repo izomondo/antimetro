@@ -4,6 +4,23 @@ Track new features, improvements, and bug fixes in **Antimetro** for Google Anti
 
 ---
 
+## v1.5.3
+
+**December 2, 2026**
+
+### Per-Session Quota Deltas, Smart 1-Click Short Notes, Numbered List Auto-Renumbering, and Antigravity 2.37.0
+
+This maintenance release refines **Quota** tracking with per-session percentage deltas (`0%`, `-1%`, `-6%`), makes short note cards (`<= 5` lines) immediately editable on the first click while preserving two-step expansion for longer notes, adds automatic renumbering for numbered lists in **Notes**, and updates compatibility for **Antigravity App 2.0 (v2.37.0)**. It includes **4 improvements**.
+
+### Improvements (4)
+
+- **Per-session quota deltas:** Added subtle color-coded session consumption counters (`0%`, `-1%`, `-6%`) next to each `W` and `5h` quota percentage. They reset to `0%` on the active model pool when you send a new message, track drops across the turn without showing spurious positives after a quota reset, and appear on the secondary pool as well whenever its quota decreases during the session.
+- **Direct 1-click editing for short note cards (`<= 5` lines):** Note cards that fit within 5 lines without clipping now show a text cursor and place the caret directly at the clicked position on the first click, dynamically adapting as you resize the Side Panel width. Longer cards (`6+` lines) continue to use the two-step expand-then-edit flow.
+- **Automatic renumbering for numbered lists in Notes:** Deleting an item from the middle (or inserting a new item with `Enter` / `Shift+Enter`) in `1. ` or `1) ` lists automatically renumbers subsequent items while preserving your cursor position, `Ctrl+Z` undo history, nested sub-lists, and independent lists separated by blank lines.
+- **Antigravity 2.37.0 compatibility:** Verified and updated compatibility metadata for **Antigravity App 2.0 (v2.37.0)**.
+
+---
+
 ## v1.5.2
 
 **December 1, 2026**

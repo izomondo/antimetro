@@ -330,8 +330,8 @@
   /* Quota Usage Row (under meter) */
   .quota-row {
     display: none;
-    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(106px, 1fr));
+    gap: 6px;
     margin-top: 9px;
     padding-top: 9px;
     border-top: 1px solid var(--am-border);
@@ -371,11 +371,11 @@
   }
   .quota-item {
     display: grid;
-    grid-template-columns: 18px 19px 38px;
+    grid-template-columns: 16px 19px 32px 26px;
     align-items: center;
-    column-gap: 6px;
+    column-gap: 4px;
     cursor: default;
-    padding: 1px 4px;
+    padding: 1px 2px;
     border-radius: 5px;
   }
   .quota-item.hidden {
@@ -415,6 +415,20 @@
     text-align: left;
     white-space: nowrap;
     line-height: 1;
+  }
+  .quota-delta {
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-align: left;
+    white-space: nowrap;
+    line-height: 1;
+    opacity: 0.78;
+    transition: color 0.35s ease, opacity 0.25s ease;
+  }
+  .quota-delta.is-zero::before {
+    content: "-";
+    visibility: hidden;
   }
 
   /* Info Card */
@@ -1342,6 +1356,10 @@
     -webkit-mask-image: linear-gradient(to bottom, #000 68%, rgba(0, 0, 0, 0.15) 100%);
     mask-image: linear-gradient(to bottom, #000 68%, rgba(0, 0, 0, 0.15) 100%);
   }
+  .note-block:not(.expanded) .block-editor:not(.is-clipped) {
+    cursor: text;
+    user-select: text;
+  }
   .note-block.expanded .block-editor {
     cursor: text;
     user-select: text;
@@ -1657,6 +1675,7 @@
                 <circle class="quota-ring-fill" cx="9" cy="9" r="6.6" stroke-dasharray="41.47" stroke-dashoffset="41.47"/>
               </svg>
               <span class="quota-pct">—</span>
+              <span class="quota-delta"></span>
             </div>
             <div id="q-g-h" class="quota-item" data-tip="">
               <span class="quota-tag">5h</span>
@@ -1665,6 +1684,7 @@
                 <circle class="quota-ring-fill" cx="9" cy="9" r="6.6" stroke-dasharray="41.47" stroke-dashoffset="41.47"/>
               </svg>
               <span class="quota-pct">—</span>
+              <span class="quota-delta"></span>
             </div>
           </div>
         </div>
@@ -1678,6 +1698,7 @@
                 <circle class="quota-ring-fill" cx="9" cy="9" r="6.6" stroke-dasharray="41.47" stroke-dashoffset="41.47"/>
               </svg>
               <span class="quota-pct">—</span>
+              <span class="quota-delta"></span>
             </div>
             <div id="q-o-h" class="quota-item" data-tip="">
               <span class="quota-tag">5h</span>
@@ -1686,6 +1707,7 @@
                 <circle class="quota-ring-fill" cx="9" cy="9" r="6.6" stroke-dasharray="41.47" stroke-dashoffset="41.47"/>
               </svg>
               <span class="quota-pct">—</span>
+              <span class="quota-delta"></span>
             </div>
           </div>
         </div>
@@ -1742,10 +1764,10 @@
       <div class="about-collapsible-inner">
         <div class="about-card-box">
           <div class="about-head">
-            <span class="about-title">Antimetro v1.5.2</span>
+            <span class="about-title">Antimetro v1.5.3</span>
             <span class="about-author">by izomondo</span>
           </div>
-          <div class="about-compat">Tested on Antigravity 2.36.0</div>
+          <div class="about-compat">Tested on Antigravity 2.37.0</div>
           <a id="about-update-link" class="about-update" href="https://github.com/izomondo/antimetro/releases/latest" target="_blank" rel="noopener noreferrer" data-tip="github.com/izomondo/antimetro/releases/latest"></a>
           <div class="about-links">
             <a class="about-link" href="https://github.com/izomondo/antimetro" target="_blank" rel="noopener noreferrer" data-tip="github.com/izomondo/antimetro">
@@ -1835,7 +1857,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
-  const APP_VERSION = "1.5.2";
+  const APP_VERSION = "1.5.3";
   const UPDATE_CHECK_INTERVAL_SEC = 86400;
   const GITHUB_LATEST_API = "https://api.github.com/repos/izomondo/antimetro/releases/latest";
   const GITHUB_RELEASES_URL = "https://github.com/izomondo/antimetro/releases/latest";
@@ -1873,6 +1895,7 @@
     pendingQuotaForce: false,
     lastQuotaTokens: -1,
     lastQuotaConv: "",
+    quotaSessions: new Map(),
     updateCheckInFlight: false,
     updateCheckedAt: 0,
     updateRetryAfterMs: 0,
@@ -3685,7 +3708,12 @@
     });
   }
 
-  function expandNoteCard(cardEl, focusEditor) {
+  function isNoteCardClipped(editor) {
+    if (!editor) return false;
+    return editor.classList.contains("is-clipped") || editor.scrollHeight > NOTES_COLLAPSED_PX + 2;
+  }
+
+  function expandNoteCard(cardEl, focusMode) {
     const id = Number(cardEl.dataset.cardId);
     const wasExpanded = cardEl.classList.contains("expanded");
     collapseAllNoteCards(id);
@@ -3703,14 +3731,29 @@
     if (!isSolo) {
       const startH = editor.offsetHeight || NOTES_COLLAPSED_PX;
       const { full, target } = measureNoteEditorHeight(cardEl, editor, true);
-      animateNoteEditorHeight(editor, startH, target, full > target ? "auto" : "hidden");
-      editor.scrollTop = savedScroll;
-      setTimeout(() => {
-        keepCardHeaderVisible(cardEl, true);
+      if (focusMode === "caret" && Math.abs(target - startH) <= 2) {
+        if (editor._animTimer) {
+          clearTimeout(editor._animTimer);
+          editor._animTimer = null;
+        }
+        editor.classList.remove("is-animating");
+        editor.classList.toggle("has-vscroll", full > target);
+        editor.style.height = target + "px";
+        editor.style.overflowY = full > target ? "auto" : "hidden";
         syncScrollRail($("ws-viewport"), false);
-      }, 305);
+      } else {
+        animateNoteEditorHeight(editor, startH, target, full > target ? "auto" : "hidden");
+        editor.scrollTop = savedScroll;
+        setTimeout(() => {
+          keepCardHeaderVisible(cardEl, true);
+          syncScrollRail($("ws-viewport"), false);
+        }, 305);
+      }
     }
-    if (focusEditor) {
+    if (focusMode === "caret") {
+      return;
+    }
+    if (focusMode) {
       try {
         editor.focus({ preventScroll: true });
       } catch (_) {
@@ -3748,6 +3791,165 @@
       else rest.push(c);
     }
     state.notes.cards = pinned.concat(rest);
+  }
+
+  function parseNumberedLists(text) {
+    const lines = text.split("\n");
+    const lists = [];
+    const stack = [];
+    let offset = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const lineStart = offset;
+      const lineEnd = offset + line.length;
+      offset = lineEnd + 1;
+
+      if (!line.trim()) {
+        stack.length = 0;
+        continue;
+      }
+
+      const m = line.match(/^([ \t]*)(\d+)([.)])([ \t]+)(.*)$/);
+      if (m) {
+        const indentW = m[1].replace(/\t/g, "    ").length;
+        const num = Number(m[2]);
+        const delim = m[3];
+        const numStart = lineStart + m[1].length;
+        const numEnd = numStart + m[2].length;
+
+        while (stack.length > 0 && stack[stack.length - 1].indentW > indentW) {
+          stack.pop();
+        }
+        if (
+          stack.length > 0 &&
+          stack[stack.length - 1].indentW === indentW &&
+          stack[stack.length - 1].delim !== delim
+        ) {
+          stack.pop();
+        }
+        let list = stack.length > 0 && stack[stack.length - 1].indentW === indentW
+          ? stack[stack.length - 1]
+          : null;
+        if (!list) {
+          list = {
+            indentW,
+            delim,
+            firstNum: num,
+            startChar: lineStart,
+            endChar: lineEnd,
+            items: [],
+          };
+          stack.push(list);
+          lists.push(list);
+        }
+        list.endChar = lineEnd;
+        list.items.push({
+          num,
+          numStart,
+          numEnd,
+        });
+      } else {
+        const wsMatch = line.match(/^([ \t]*)/);
+        const lineIndentW = wsMatch ? wsMatch[1].replace(/\t/g, "    ").length : 0;
+        while (stack.length > 0 && stack[stack.length - 1].indentW >= lineIndentW) {
+          stack.pop();
+        }
+      }
+    }
+    return lists;
+  }
+
+  function computeNumberedListEdits(prevVal, nextVal, caretStart, caretEnd) {
+    const nextLists = parseNumberedLists(nextVal);
+    if (!nextLists.length) return [];
+    const prevLists = prevVal ? parseNumberedLists(prevVal) : [];
+    const prevLineCount = prevVal ? prevVal.split("\n").length : 0;
+    const nextLineCount = nextVal.split("\n").length;
+    const isDeletion = nextVal.length < prevVal.length;
+    const slack = Math.max(0, prevVal.length - nextVal.length) + 40;
+    const edits = [];
+
+    for (const list of nextLists) {
+      let startNum = list.firstNum;
+      if (startNum !== 1 && isDeletion) {
+        const hadOneList = prevLists.some(
+          (p) =>
+            p.indentW === list.indentW &&
+            p.delim === list.delim &&
+            p.firstNum === 1 &&
+            p.items.length > list.items.length &&
+            p.endChar >= list.startChar &&
+            p.startChar <= list.endChar + slack
+        );
+        if (hadOneList) {
+          startNum = 1;
+        }
+      }
+
+      const singleLineDigitEdit =
+        prevLineCount === nextLineCount &&
+        caretStart === caretEnd &&
+        list.items.length === 1 &&
+        caretStart > list.items[0].numStart &&
+        caretStart <= list.items[0].numEnd;
+      if (singleLineDigitEdit) continue;
+
+      for (let idx = 0; idx < list.items.length; idx++) {
+        const item = list.items[idx];
+        const wantStr = String(startNum + idx);
+        if (nextVal.slice(item.numStart, item.numEnd) !== wantStr) {
+          edits.push({ start: item.numStart, end: item.numEnd, newNum: wantStr });
+        }
+      }
+    }
+    return edits;
+  }
+
+  function shiftOffsetByEdits(pos, edits) {
+    let shift = 0;
+    for (const ed of edits) {
+      const delta = ed.newNum.length - (ed.end - ed.start);
+      if (pos >= ed.end) {
+        shift += delta;
+      } else if (pos > ed.start) {
+        shift += ed.newNum.length - (pos - ed.start);
+      }
+    }
+    return Math.max(0, pos + shift);
+  }
+
+  function renumberEditorLists(editor, prevVal) {
+    if (!editor || editor._renumbering) return;
+    const nextVal = editor.value;
+    if (!nextVal) return;
+    const caretStart = editor.selectionStart || 0;
+    const caretEnd = editor.selectionEnd || 0;
+    const edits = computeNumberedListEdits(prevVal, nextVal, caretStart, caretEnd);
+    if (!edits.length) return;
+
+    const newCaretStart = shiftOffsetByEdits(caretStart, edits);
+    const newCaretEnd = shiftOffsetByEdits(caretEnd, edits);
+
+    editor._renumbering = true;
+    try {
+      for (let i = edits.length - 1; i >= 0; i--) {
+        const ed = edits[i];
+        editor.setSelectionRange(ed.start, ed.end);
+        let applied = false;
+        try {
+          applied = Boolean(document.execCommand && document.execCommand("insertText", false, ed.newNum));
+        } catch (_) {}
+        if (!applied || editor.value.slice(ed.start, ed.start + ed.newNum.length) !== ed.newNum) {
+          editor.setRangeText(ed.newNum, ed.start, ed.end, "preserve");
+        }
+      }
+      try {
+        editor.setSelectionRange(newCaretStart, newCaretEnd);
+      } catch (_) {}
+    } finally {
+      editor._renumbering = false;
+    }
   }
 
   function buildNoteBlockElement(card, solo, boundConvKey) {
@@ -3880,6 +4082,10 @@
     bindAutoHideScrollbar(editor);
     editor.addEventListener("mousedown", (e) => {
       if (editor.readOnly && e.button === 0) {
+        if (state.notes.conv === boundConvKey && (!isNoteCardClipped(editor) || !editor.value.trim())) {
+          expandNoteCard(el, "caret");
+          return;
+        }
         e.preventDefault();
       }
     });
@@ -3960,8 +4166,17 @@
       }
     });
 
-    editor.addEventListener("input", () => {
+    editor.addEventListener("input", (e) => {
+      if (editor._renumbering) return;
       if (state.notes.conv !== boundConvKey) return;
+      const inputType = e && e.inputType ? e.inputType : "";
+      if (
+        !(e && e.isComposing) &&
+        inputType !== "historyUndo" &&
+        inputType !== "historyRedo"
+      ) {
+        renumberEditorLists(editor, card.text || "");
+      }
       const val = editor.value;
       if (solo && card.id === 0) {
         if (val.length > 0) {
@@ -4058,8 +4273,26 @@
         return;
       }
       if (!el.classList.contains("expanded")) {
-        const shouldFocus = !editor.value.trim();
-        expandNoteCard(el, shouldFocus);
+        const directClick = !e.target.closest(".block-head") && (!isNoteCardClipped(editor) || !editor.value.trim());
+        if (directClick) {
+          expandNoteCard(el, "caret");
+          if (e.target !== editor) {
+            const edRect = editor.getBoundingClientRect();
+            try {
+              editor.focus({ preventScroll: true });
+            } catch (_) {
+              editor.focus();
+            }
+            if (e.clientY >= edRect.bottom || !editor.value.trim()) {
+              const end = editor.value.length;
+              try {
+                editor.setSelectionRange(end, end);
+              } catch (_) {}
+            }
+          }
+        } else {
+          expandNoteCard(el, false);
+        }
         return;
       }
       if (e.target !== editor && !e.target.closest(".block-head")) {
@@ -5701,7 +5934,121 @@
     return "var(--am-ok)";
   }
 
-  function applyQuotaBucket(elId, bucket) {
+  function readQuotaSnapshot(q) {
+    if (!q || !q.available) {
+      return { gw: null, gh: null, ow: null, oh: null };
+    }
+    const readPct = (b) => (b && Number.isFinite(Number(b.pct)))
+      ? Math.max(0, Math.min(100, Math.round(Number(b.pct))))
+      : null;
+    return {
+      gw: readPct(q.gemini && q.gemini.weekly),
+      gh: readPct(q.gemini && q.gemini.five_hour),
+      ow: readPct(q.other && q.other.weekly),
+      oh: readPct(q.other && q.other.five_hour),
+    };
+  }
+
+  function startQuotaSession(key, userMessages, activeGroup) {
+    if (state.quotaSessions.size >= 50 && !state.quotaSessions.has(key)) {
+      const oldestKey = state.quotaSessions.keys().next().value;
+      if (oldestKey !== undefined) state.quotaSessions.delete(oldestKey);
+    }
+    const baseline = readQuotaSnapshot(state.lastQuota);
+    const sess = {
+      userMessages,
+      activeGroup: activeGroup || "",
+      baseline,
+      deltas: {
+        gw: baseline.gw !== null ? 0 : null,
+        gh: baseline.gh !== null ? 0 : null,
+        ow: baseline.ow !== null ? 0 : null,
+        oh: baseline.oh !== null ? 0 : null,
+      },
+      hasSession: true,
+      frozen: false,
+      awaitingPostTurn: false,
+    };
+    state.quotaSessions.set(key, sess);
+    return sess;
+  }
+
+  function updateCurrentQuotaSession(q, isPostTurnForce) {
+    if (!q || !q.available) return;
+    const key = convKey(currentConv());
+    const sess = state.quotaSessions.get(key);
+    if (!sess || !sess.hasSession || sess.frozen) return;
+
+    const snap = readQuotaSnapshot(q);
+    for (const k of ["gw", "gh", "ow", "oh"]) {
+      const cur = snap[k];
+      if (cur === null) continue;
+      if (sess.baseline[k] === null) {
+        sess.baseline[k] = cur;
+        sess.deltas[k] = 0;
+      } else if (cur > sess.baseline[k]) {
+        sess.baseline[k] = cur;
+        sess.deltas[k] = 0;
+      } else {
+        sess.deltas[k] = cur - sess.baseline[k];
+      }
+    }
+
+    if (isPostTurnForce) {
+      const d = state.lastData;
+      const idle = !d || (!d.is_busy && !d.compact_in_flight && !d.has_bg_work);
+      if (idle && !state.quotaActiveTimer && !state.quotaAfterTurnTimer) {
+        sess.awaitingPostTurn = false;
+        sess.frozen = true;
+      }
+    }
+  }
+
+  function syncQuotaSessionForContext(conv, d, wasPrevEmptyConv) {
+    const key = convKey(conv);
+    if (!d || d.status !== "ok") return false;
+    const curMsgs = Number(d.user_messages) || 0;
+    const curGroup = d.active_quota_group || "";
+    const nowBusy = Boolean(d.is_busy || d.compact_in_flight);
+    const prev = state.quotaSessions.get(key);
+
+    if (!prev) {
+      const createdAt = d.first_message_at ? Date.parse(d.first_message_at) : NaN;
+      const isRecentFirst = Number.isFinite(createdAt) && (Date.now() - createdAt) < 30000;
+      if (wasPrevEmptyConv && curMsgs >= 1 && (nowBusy || isRecentFirst)) {
+        startQuotaSession(key, curMsgs, curGroup);
+        return true;
+      }
+      state.quotaSessions.set(key, {
+        userMessages: curMsgs,
+        activeGroup: curGroup,
+        baseline: null,
+        deltas: null,
+        hasSession: false,
+        frozen: true,
+        awaitingPostTurn: false,
+      });
+      return false;
+    }
+
+    if (curMsgs > prev.userMessages) {
+      startQuotaSession(key, curMsgs, curGroup || prev.activeGroup);
+      return true;
+    }
+
+    let changed = false;
+    if (curGroup && prev.activeGroup !== curGroup) {
+      prev.activeGroup = curGroup;
+      changed = prev.hasSession;
+    }
+    if (nowBusy && prev.hasSession) {
+      prev.frozen = false;
+      prev.awaitingPostTurn = true;
+    }
+    return changed;
+  }
+
+  function applyQuotaBucket(elId, bucket, deltaVal) {
     const el = $(elId);
     if (!el) return;
     if (!bucket) {
@@ -5720,6 +6067,18 @@
     const pctEl = el.querySelector(".quota-pct");
     if (pctEl) {
       pctEl.textContent = pct + "%";
+    }
+    const deltaEl = el.querySelector(".quota-delta");
+    if (deltaEl) {
+      if (deltaVal === null || deltaVal === undefined) {
+        deltaEl.classList.remove("is-zero");
+        deltaEl.textContent = "";
+      } else {
+        const d = Math.min(0, Math.round(deltaVal));
+        deltaEl.classList.toggle("is-zero", d === 0);
+        deltaEl.textContent = d + "%";
+        deltaEl.style.color = quotaColor(pct);
+      }
     }
     const resetStr = fmtResetIn(bucket.reset_time);
     setTip(el, resetStr ? ("Resets in " + resetStr) : "");
@@ -5740,15 +6099,27 @@
       row.classList.remove("visible");
       return;
     }
+    const sess = state.quotaSessions.get(convKey(currentConv()));
+    const showSession = Boolean(sess && sess.hasSession);
+    const activeGroup = showSession
+      ? (sess.activeGroup || (state.lastData && state.lastData.active_quota_group) || "")
+      : "";
+    const pickDelta = (group, key) => {
+      if (!showSession || !sess.deltas) return null;
+      const val = sess.deltas[key];
+      if (val === null || val === undefined) return null;
+      if (val < 0 || (val === 0 && group === activeGroup)) return val;
+      return null;
+    };
     if (gEl) gEl.classList.toggle("hidden", !hasG);
     if (oEl) oEl.classList.toggle("hidden", !hasO);
     if (hasG) {
-      applyQuotaBucket("q-g-w", q.gemini.weekly);
-      applyQuotaBucket("q-g-h", q.gemini.five_hour);
+      applyQuotaBucket("q-g-w", q.gemini.weekly, pickDelta("gemini", "gw"));
+      applyQuotaBucket("q-g-h", q.gemini.five_hour, pickDelta("gemini", "gh"));
     }
     if (hasO) {
-      applyQuotaBucket("q-o-w", q.other.weekly);
-      applyQuotaBucket("q-o-h", q.other.five_hour);
+      applyQuotaBucket("q-o-w", q.other.weekly, pickDelta("other", "ow"));
+      applyQuotaBucket("q-o-h", q.other.five_hour, pickDelta("other", "oh"));
     }
     row.classList.add("visible");
   }
@@ -5871,6 +6242,7 @@
       const q = ev && ev.data;
       if (q && typeof q === "object") {
         state.lastQuota = q;
+        updateCurrentQuotaSession(q, false);
         renderQuota(q);
       }
     };
@@ -5980,7 +6352,7 @@
     return expired.join("|");
   }
 
-  function triggerForceQuotaNow() {
+  function triggerForceQuotaNow(isPostTurn) {
     if (state.quotaActiveTimer) {
       clearTimeout(state.quotaActiveTimer);
       state.quotaActiveTimer = null;
@@ -5991,7 +6363,7 @@
     }
     state.pendingQuotaForce = false;
     state.lastQuotaForceAt = Date.now();
-    fetchQuota(true);
+    fetchQuota(true, Boolean(isPostTurn));
   }
 
   function needsExpiredQuotaForce(q) {
@@ -6004,13 +6376,14 @@
     return "";
   }
 
-  async function fetchQuota(force) {
+  async function fetchQuota(force, isPostTurnForce) {
     try {
       const url = force ? "/api/quota?force=1" : "/api/quota";
       const res = await apiFetch(url, { method: "GET" });
       if (!res.ok) return;
       const data = await res.json();
       state.lastQuota = data;
+      updateCurrentQuotaSession(data, Boolean(isPostTurnForce));
       renderQuota(data);
       if (quotaChannel && data && data.available) {
         try {
@@ -6093,6 +6466,9 @@
 
     if (d.status !== "ok") {
       applyActiveQuotaGroup("");
+      if (isConvSwitch && state.lastQuota) {
+        renderQuota(state.lastQuota);
+      }
       applyContextBreakdownTip(null);
       clearCompactPending();
       stopWorkingCompactBtn();
@@ -6185,7 +6561,9 @@
     }
 
     const nowBusy = Boolean(d.is_busy || d.compact_in_flight);
-    const isBrandNewConv = state.lastQuotaConv === "" && Boolean(conv) && nowBusy && tokens > 0;
+    const wasPrevEmptyConv = state.lastQuotaConv === "" && Boolean(conv);
+    const isBrandNewConv = wasPrevEmptyConv && nowBusy && tokens > 0;
+    const quotaSessionChanged = syncQuotaSessionForContext(conv, d, wasPrevEmptyConv);
     if (state.lastQuotaConv !== conv && !isBrandNewConv) {
       state.wasBusy = false;
       state.lastQuotaConv = conv;
@@ -6200,12 +6578,12 @@
         state.lastQuotaTokens = tokens;
         const elapsed = Date.now() - state.lastQuotaForceAt;
         if (elapsed >= 15000) {
-          triggerForceQuotaNow();
+          triggerForceQuotaNow(false);
         } else if (!state.quotaActiveTimer) {
           state.quotaActiveTimer = setTimeout(() => {
             state.quotaActiveTimer = null;
             if (state.lastData && (state.lastData.is_busy || state.lastData.compact_in_flight)) {
-              triggerForceQuotaNow();
+              triggerForceQuotaNow(false);
             }
           }, Math.max(250, 15000 - elapsed));
         }
@@ -6217,11 +6595,18 @@
         clearTimeout(state.quotaActiveTimer);
         state.quotaActiveTimer = null;
       }
+      const sess = state.quotaSessions.get(key);
+      if (sess && sess.hasSession) {
+        sess.awaitingPostTurn = true;
+      }
       if (state.quotaAfterTurnTimer) clearTimeout(state.quotaAfterTurnTimer);
       state.quotaAfterTurnTimer = setTimeout(() => {
         state.quotaAfterTurnTimer = null;
-        triggerForceQuotaNow();
+        triggerForceQuotaNow(true);
       }, 1500);
+    }
+    if ((isConvSwitch || quotaSessionChanged) && state.lastQuota) {
+      renderQuota(state.lastQuota);
     }
     state.wasBusy = nowBusy;
 
@@ -6274,7 +6659,7 @@
 
   window.addEventListener("focus", () => {
     if (state.pendingQuotaForce) {
-      triggerForceQuotaNow();
+      triggerForceQuotaNow(true);
     } else {
       fetchQuota(false);
     }
@@ -6311,7 +6696,7 @@
       clearTimeout(state.timer);
       poll();
       if (state.pendingQuotaForce) {
-        triggerForceQuotaNow();
+        triggerForceQuotaNow(true);
       } else {
         fetchQuota(false);
       }
