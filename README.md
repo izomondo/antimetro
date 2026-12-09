@@ -2,14 +2,14 @@
 
 **Live token meter, model quota rings, smart auto-compact, per-chat notes, and instant search for Antigravity App 2.0.**
 
-Tested on **Antigravity App 2.0 (v2.37.0)** · Pure **Rust** (`0` external crates, ~690 KB) · By **[izomondo](https://izomondo.com)**
+Tested on **Antigravity App 2.0 (v2.39.0)** · Pure **Rust** (`0` external crates, ~690 KB) · By **[izomondo](https://izomondo.com)**
 
 <table>
   <tr>
     <td align="center" valign="top" width="50%">
-      <img src="assets/screenshot-light.png" alt="Antimetro — Live token meter, model quota rings, auto-compact, and Notes (Light theme)" width="360" />
+      <img src="assets/screenshot-light.png" alt="Antimetro — Live token meter, model quota rings, auto-compact, and drag-to-reorder Notes (Light theme)" width="360" />
       <br />
-      <sub><b>Light theme:</b> Live tokens, model quota rings, draggable auto-compact pin, and <b>Notes</b></sub>
+      <sub><b>Light theme:</b> Live tokens, model quota rings, draggable auto-compact pin, and drag-to-reorder <b>Notes</b></sub>
     </td>
     <td align="center" valign="top" width="50%">
       <img src="assets/screenshot-dark.png" alt="Antimetro — Compacted chat with 1-click Undo and global Search (Dark theme)" width="360" />
@@ -42,7 +42,7 @@ Once a chat passes **150K–200K tokens**:
 - **Smart Auto-compact** — toggle **Auto-compact** and drag the blue threshold pin right on the meter (`10K–500K`). Remembered per chat and always waits until the model finishes its turn.
 - **Per-chat Notes** — fast card-based notes with automatic saving, auto-continuing bullet/numbered lists (`Enter` / `Shift+Enter`) with automatic renumbering, **Pin to top**, drag-and-drop card reordering within pinned/unpinned groups, instant edit on short cards (`<= 5` lines) and clean 5-line collapse when you click away, and automatic cleanup when you delete a chat in Antigravity.
 - **Instant Search (`Ctrl+F` / `Cmd+F`)** — search across up to 500 recent chats (including archived chats), your notes, and older messages hidden after compaction (`before compact`), or narrow search to the current chat with one click.
-- **Native feel, 100% local** — automatically matches your Antigravity light/dark theme and accent color. The Rust sidecar runs strictly on `127.0.0.1` with zero telemetry and zero external dependencies (the panel checks GitHub Releases once every 24 hours to notify you of new versions, sending zero user data).
+- **Native feel, 100% local** — automatically matches your Antigravity light/dark theme and accent color. The Rust sidecar runs strictly on `127.0.0.1` with zero telemetry and zero external dependencies (the optional 24-hour GitHub Releases version check sends zero user data and can be turned off in **About**).
 
 > **Good to know:** If you switch model families mid-chat (or after a prompt-cache expiry), tokenizers recount the history slightly differently, so `/ session` may briefly jump or dip on that turn before returning to normal.
 
@@ -51,10 +51,10 @@ Once a chat passes **150K–200K tokens**:
 ## Easy Installation (No Rust Required)
 
 1. Download the archive for your OS from **[Releases](https://github.com/izomondo/antimetro/releases)**:
-   - **Windows (x64):** `Antimetro-v1.5.3-Windows-x64.zip`
-   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.3-macOS-arm64.zip`
-   - **macOS (Intel):** `Antimetro-v1.5.3-macOS-x64.zip`
-   - **Linux (x64):** `Antimetro-v1.5.3-Linux-x64.tar.gz`
+   - **Windows (x64):** `Antimetro-v1.5.4-Windows-x64.zip`
+   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.4-macOS-arm64.zip`
+   - **macOS (Intel):** `Antimetro-v1.5.4-macOS-x64.zip`
+   - **Linux (x64):** `Antimetro-v1.5.4-Linux-x64.tar.gz`
 2. Unpack and run the installer:
    - **Windows:** Double-click **`Install.bat`** (if Windows SmartScreen asks, click *More info → Run anyway* — release binaries are unsigned and built publicly via GitHub Actions).
    - **macOS:** Double-click **`Install.command`** (if macOS asks, allow it in *System Settings → Privacy & Security*).

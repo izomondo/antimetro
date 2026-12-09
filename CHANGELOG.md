@@ -4,6 +4,26 @@ Track new features, improvements, and bug fixes in **Antimetro** for Google Anti
 
 ---
 
+## v1.5.4
+
+**December 9, 2026**
+
+### Quota Session Reset on Plugin Compaction, Opt-Out Update Check, Numbered List Fix, and Antigravity 2.39.0
+
+This maintenance release resets per-session **Quota** deltas to `0%` when starting compaction via **Compact now** or **Auto-compact** (while leaving native Antigravity auto-compaction undisturbed), adds an **Auto-check updates** toggle in **About**, fixes a duplicate-line bug when pressing `Enter` between numbered list items in **Notes**, refreshes the light screenshot and social preview to showcase card drag-and-drop reordering, and updates compatibility for **Antigravity App 2.0 (v2.39.0)**. It includes **3 improvements** and **1 fix**.
+
+### Improvements (3)
+
+- **Reset quota session deltas on plugin compaction:** Launching **Compact now**, **Auto-compact**, or `/compact` now resets the active pool's per-session quota delta back to `0%` (just like starting a new prompt), while native Antigravity auto-compaction mid-turn preserves the ongoing turn's quota delta.
+- **Opt-out update check toggle in About:** Added an **Auto-check updates** switch inside **About** (enabled by default, persisted in `settings.json`) so you can disable the 24-hour GitHub Releases check at any time with zero external network requests.
+- **Antigravity 2.39.0 compatibility & refreshed visuals:** Verified compatibility with **Antigravity App 2.0 (v2.39.0)** and updated the light screenshot, README captions, and social preview to highlight the **Notes** drag-and-drop reordering handle.
+
+### Fixes (1)
+
+- **Fixed duplicate numbered items on `Enter` between list lines in Notes:** Pressing `Enter` or `Shift+Enter` to insert a new item between existing numbered items (`1.` and `2.`) no longer triggers the fallback insertion after live renumbering, preventing two blank items (`2.` and `3.`) from appearing and pushing `2.` to `4.`.
+
+---
+
 ## v1.5.3
 
 **December 2, 2026**

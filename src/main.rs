@@ -113,6 +113,7 @@ struct SettingsStore {
     has_pending_draft: bool,
     cutoffs: HashMap<String, RevertCutoff>,
     cutoff_order: Vec<String>,
+    auto_update_check: bool,
     update_checked_at: u64,
     latest_version: String,
     rev: u64,
@@ -228,6 +229,7 @@ struct ChatScanSummary {
     user_messages: u64,
     model_messages: u64,
     checkpoint_count: u64,
+    manual_compact_count: u64,
     last_checkpoint_step: u64,
     undo_step_index: Option<u64>,
     compact_in_flight: bool,
@@ -256,6 +258,7 @@ struct ChatScanState {
     user_messages: u64,
     model_messages: u64,
     checkpoint_count: u64,
+    manual_compact_count: u64,
     last_checkpoint_step: u64,
     last_non_compact_step: Option<u64>,
     undo_step_index: Option<u64>,
@@ -287,6 +290,7 @@ impl ChatScanState {
             user_messages: self.user_messages,
             model_messages: self.model_messages,
             checkpoint_count: self.checkpoint_count,
+            manual_compact_count: self.manual_compact_count,
             last_checkpoint_step: self.last_checkpoint_step,
             undo_step_index: if has_bg_work { None } else { self.undo_step_index },
             compact_in_flight: self.compact_in_flight,
@@ -519,6 +523,7 @@ fn main() {
             has_pending_draft,
             cutoffs: loaded.cutoffs,
             cutoff_order: loaded.cutoff_order,
+            auto_update_check: loaded.auto_update_check,
             update_checked_at: loaded.update_checked_at,
             latest_version: loaded.latest_version,
             rev: 1,
@@ -655,7 +660,6 @@ fn backup_corrupt_file(path: &Path) {
     set_unix_private_file_perms(&bak);
 }
 
-#[derive(Default)]
 struct LoadedStoreData {
     chats: HashMap<String, Settings>,
     chat_order: Vec<String>,
@@ -663,8 +667,25 @@ struct LoadedStoreData {
     draft_updated_at: u64,
     cutoffs: HashMap<String, RevertCutoff>,
     cutoff_order: Vec<String>,
+    auto_update_check: bool,
     update_checked_at: u64,
     latest_version: String,
+}
+
+impl Default for LoadedStoreData {
+    fn default() -> Self {
+        Self {
+            chats: HashMap::new(),
+            chat_order: Vec::new(),
+            draft: Settings::default(),
+            draft_updated_at: 0,
+            cutoffs: HashMap::new(),
+            cutoff_order: Vec::new(),
+            auto_update_check: true,
+            update_checked_at: 0,
+            latest_version: String::new(),
+        }
+    }
 }
 
 fn is_draft_conv(conv: &str) -> bool {
@@ -766,7 +787,9 @@ fn save_settings_store(store: &SettingsStore) -> std::io::Result<()> {
             ));
         }
     }
-    out.push_str("},\"update\":{\"checked_at\":");
+    out.push_str("},\"update\":{\"enabled\":");
+    out.push_str(if store.auto_update_check { "true" } else { "false" });
+    out.push_str(",\"checked_at\":");
     out.push_str(&store.update_checked_at.to_string());
     out.push_str(",\"latest_version\":\"");
     out.push_str(&json_escape(&store.latest_version));
@@ -1397,15 +1420,17 @@ fn normalize_semver(s: &str) -> Option<String> {
 fn handle_get_update_state(state: &AppState) -> String {
     match state.settings.lock() {
         Ok(store) => format!(
-            r#"{{"checked_at":{},"latest_version":"{}"}}"#,
+            r#"{{"enabled":{},"checked_at":{},"latest_version":"{}"}}"#,
+            store.auto_update_check,
             store.update_checked_at,
             json_escape(&store.latest_version)
         ),
-        Err(_) => r#"{"checked_at":0,"latest_version":""}"#.to_string(),
+        Err(_) => r#"{"enabled":true,"checked_at":0,"latest_version":""}"#.to_string(),
     }
 }
 
 fn handle_post_update_state(state: &AppState, body: &[u8]) -> (u16, String) {
+    let mut enabled: Option<bool> = None;
     let mut checked_at: Option<u64> = None;
     let mut latest_ver: Option<String> = None;
     let mut ok = true;
@@ -1414,6 +1439,13 @@ fn handle_post_update_state(state: &AppState, body: &[u8]) -> (u16, String) {
         let mut idx = 0;
         skip_ws(v, &mut idx);
         match k.as_str() {
+            "enabled" => {
+                if let Some(b) = parse_bool(v, &mut idx) {
+                    enabled = Some(b);
+                } else {
+                    ok = false;
+                }
+            }
             "checked_at" => {
                 if let Some(ts) = parse_u64(v, &mut idx) {
                     checked_at = Some(ts);
@@ -1446,10 +1478,13 @@ fn handle_post_update_state(state: &AppState, body: &[u8]) -> (u16, String) {
         return (500, r#"{"error":"Internal lock error"}"#.to_string());
     };
 
+    if let Some(en) = enabled {
+        store.auto_update_check = en;
+    }
     let max_now = unix_now_secs().saturating_add(60);
     if let Some(ts) = checked_at {
         store.update_checked_at = ts.min(max_now);
-    } else {
+    } else if latest_ver.is_some() || enabled.is_none() {
         store.update_checked_at = unix_now_secs();
     }
     if let Some(ver) = latest_ver {
@@ -1469,7 +1504,8 @@ fn handle_post_update_state(state: &AppState, body: &[u8]) -> (u16, String) {
     (
         200,
         format!(
-            r#"{{"ok":true,"checked_at":{},"latest_version":"{}"}}"#,
+            r#"{{"ok":true,"enabled":{},"checked_at":{},"latest_version":"{}"}}"#,
+            store.auto_update_check,
             store.update_checked_at,
             json_escape(&store.latest_version)
         ),
@@ -4058,6 +4094,9 @@ fn apply_step_to_scan(pending: &mut ChatScanState, m: &StepMetrics) {
 
     if m.is_compact_cmd {
         pending.compact_in_flight = !failed;
+        if !failed {
+            pending.manual_compact_count = pending.manual_compact_count.saturating_add(1);
+        }
     } else if is_user {
         pending.compact_in_flight = false;
         pending.undo_step_index = None;
@@ -4348,7 +4387,7 @@ fn format_scan_json(etag: &str, settings_json: &str, scan: &ChatScanSummary) -> 
     };
 
     format!(
-        r#"{{"status":"ok","etag":"{}","context_tokens":{},"step_index":{},"message_count":{},"user_messages":{},"model_messages":{},"checkpoint_count":{},"last_checkpoint_step":{},"undo_step_index":{},"compact_in_flight":{},"first_message_at":"{}","last_message_at":"{}","has_delta":{},"delta_tokens":{},"just_compressed":{},"is_busy":{},"has_bg_work":{},"turn_finished":{},"active_quota_group":"{}","breakdown":{{"tools":{},"replies":{},"system":{},"user":{},"summary":{}}},"settings":{}}}"#,
+        r#"{{"status":"ok","etag":"{}","context_tokens":{},"step_index":{},"message_count":{},"user_messages":{},"model_messages":{},"checkpoint_count":{},"manual_compact_count":{},"last_checkpoint_step":{},"undo_step_index":{},"compact_in_flight":{},"first_message_at":"{}","last_message_at":"{}","has_delta":{},"delta_tokens":{},"just_compressed":{},"is_busy":{},"has_bg_work":{},"turn_finished":{},"active_quota_group":"{}","breakdown":{{"tools":{},"replies":{},"system":{},"user":{},"summary":{}}},"settings":{}}}"#,
         json_escape(etag),
         scan.context_tokens,
         scan.latest_step_index,
@@ -4356,6 +4395,7 @@ fn format_scan_json(etag: &str, settings_json: &str, scan: &ChatScanSummary) -> 
         scan.user_messages,
         scan.model_messages,
         scan.checkpoint_count,
+        scan.manual_compact_count,
         scan.last_checkpoint_step,
         undo_json,
         scan.compact_in_flight,
@@ -4576,6 +4616,17 @@ fn parse_json_u64_field(b: &[u8], target: &str) -> Option<u64> {
     found
 }
 
+fn parse_json_bool_field(b: &[u8], target: &str) -> Option<bool> {
+    let mut found = None;
+    parse_json_object_entries(b, |key, val_slice| {
+        if found.is_none() && key == target {
+            let mut idx = 0;
+            found = parse_bool(val_slice, &mut idx);
+        }
+    })?;
+    found
+}
+
 fn parse_settings_store_data(b: &[u8]) -> Option<LoadedStoreData> {
     let mut data = LoadedStoreData::default();
     let mut seen_known = false;
@@ -4645,6 +4696,9 @@ fn parse_settings_store_data(b: &[u8]) -> Option<LoadedStoreData> {
             });
         } else if key == "update" && val_slice.first() == Some(&b'{') {
             seen_known = true;
+            if let Some(enabled) = parse_json_bool_field(val_slice, "enabled") {
+                data.auto_update_check = enabled;
+            }
             let max_now = unix_now_secs().saturating_add(60);
             data.update_checked_at = parse_json_u64_field(val_slice, "checked_at")
                 .unwrap_or(0)
@@ -5248,6 +5302,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -5327,6 +5382,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -5526,6 +5582,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -5726,6 +5783,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -5787,6 +5845,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -5818,8 +5877,105 @@ mod tests {
         assert_eq!(ok_st, 200);
 
         let loaded = load_settings_store_data(&dir.join("settings.json"));
+        assert!(loaded.auto_update_check);
         assert_eq!(loaded.latest_version, "1.5.2");
         assert!(loaded.update_checked_at > 0 && loaded.update_checked_at <= unix_now_secs() + 60);
+
+        let prev_ts = loaded.update_checked_at;
+        let (toggle_st, toggle_body) =
+            handle_post_update_state(&state, br#"{"enabled":false}"#);
+        assert_eq!(toggle_st, 200);
+        assert!(toggle_body.contains(r#""enabled":false"#));
+        let loaded_off = load_settings_store_data(&dir.join("settings.json"));
+        assert!(!loaded_off.auto_update_check);
+        assert_eq!(loaded_off.update_checked_at, prev_ts);
+
+        let get_body = handle_get_update_state(&state);
+        assert!(get_body.contains(r#""enabled":false"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_compact_count_distinguishes_slash_compact_from_native_autocompact() {
+        let dir = env::temp_dir().join(format!("antimetro_test_mcompact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = "66666666-6666-6666-6666-666666666666";
+        let t_path = transcript_path(&dir, conv);
+        fs::create_dir_all(t_path.parent().unwrap()).unwrap();
+
+        let lines = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"hello"}"#, "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1000,"cache_read_tokens":500000,"content":"working"}"#, "\n",
+            r#"{"step_index":2,"type":"CHECKPOINT","status":"DONE","output_tokens":5000}"#, "\n",
+            r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"/compact"}"#, "\n",
+            r#"{"step_index":4,"type":"CHECKPOINT","status":"DONE","output_tokens":3200}"#, "\n"
+        );
+        fs::write(&t_path, lines).unwrap();
+
+        let state = AppState {
+            app_data: dir.clone(),
+            notes_dir: dir.join("notes"),
+            token: None,
+            default_conv: None,
+            ls_address: None,
+            csrf_token: None,
+            preload_js: String::new(),
+            settings: Arc::new(Mutex::new(SettingsStore {
+                chats: HashMap::new(),
+                chat_order: Vec::new(),
+                draft: Settings::default(),
+                draft_updated_at: 0,
+                draft_epoch: 1,
+                has_pending_draft: false,
+                cutoffs: HashMap::new(),
+                cutoff_order: Vec::new(),
+                auto_update_check: true,
+                update_checked_at: 0,
+                latest_version: String::new(),
+                rev: 1,
+                path: dir.join("settings.json"),
+            })),
+            notes_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            scans: Arc::new(Mutex::new(HashMap::new())),
+            chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
+            ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
+            quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            last_prune_at: Arc::new(Mutex::new(None)),
+            search_gen: Arc::new(AtomicUsize::new(0)),
+            done_sound_mp3: Arc::new(OnceLock::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // Native checkpoint alone (steps 0..2) must leave manual_compact_count == 0
+        let native_only = update_chat_scan(
+            &state,
+            conv,
+            &t_path,
+            fs::metadata(&t_path).unwrap().len(),
+            Some(RevertCutoff {
+                bytes_len: fs::metadata(&t_path).unwrap().len(),
+                max_step: 2,
+            }),
+        );
+        assert_eq!(native_only.checkpoint_count, 1);
+        assert_eq!(native_only.manual_compact_count, 0);
+
+        // Full transcript including `/compact` + second CHECKPOINT increments manual_compact_count
+        if let Ok(mut guard) = state.scans.lock() {
+            guard.remove(conv);
+        }
+        let full = update_chat_scan(
+            &state,
+            conv,
+            &t_path,
+            fs::metadata(&t_path).unwrap().len(),
+            None,
+        );
+        assert_eq!(full.checkpoint_count, 2);
+        assert_eq!(full.manual_compact_count, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5900,6 +6056,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -6002,6 +6159,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,
@@ -6104,6 +6262,7 @@ mod tests {
                 has_pending_draft: false,
                 cutoffs: HashMap::new(),
                 cutoff_order: Vec::new(),
+                auto_update_check: true,
                 update_checked_at: 0,
                 latest_version: String::new(),
                 rev: 1,

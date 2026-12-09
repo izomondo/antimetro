@@ -824,6 +824,19 @@
     color: var(--am-muted);
     text-align: center;
   }
+  .about-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 0;
+  }
+  .about-toggle-label {
+    font-size: 13px;
+    color: var(--am-muted);
+    cursor: pointer;
+    user-select: none;
+  }
   .about-update {
     display: none;
     align-items: center;
@@ -1764,10 +1777,17 @@
       <div class="about-collapsible-inner">
         <div class="about-card-box">
           <div class="about-head">
-            <span class="about-title">Antimetro v1.5.3</span>
+            <span class="about-title">Antimetro v1.5.4</span>
             <span class="about-author">by izomondo</span>
           </div>
-          <div class="about-compat">Tested on Antigravity 2.37.0</div>
+          <div class="about-compat">Tested on Antigravity 2.39.0</div>
+          <div class="about-toggle-row">
+            <label class="about-toggle-label" for="in-update-check" data-tip="Check GitHub Releases once every 24h">Auto-check updates</label>
+            <label class="switch">
+              <input id="in-update-check" type="checkbox" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
           <a id="about-update-link" class="about-update" href="https://github.com/izomondo/antimetro/releases/latest" target="_blank" rel="noopener noreferrer" data-tip="github.com/izomondo/antimetro/releases/latest"></a>
           <div class="about-links">
             <a class="about-link" href="https://github.com/izomondo/antimetro" target="_blank" rel="noopener noreferrer" data-tip="github.com/izomondo/antimetro">
@@ -1857,7 +1877,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
-  const APP_VERSION = "1.5.3";
+  const APP_VERSION = "1.5.4";
   const UPDATE_CHECK_INTERVAL_SEC = 86400;
   const GITHUB_LATEST_API = "https://api.github.com/repos/izomondo/antimetro/releases/latest";
   const GITHUB_RELEASES_URL = "https://github.com/izomondo/antimetro/releases/latest";
@@ -1897,6 +1917,7 @@
     lastQuotaConv: "",
     quotaSessions: new Map(),
     updateCheckInFlight: false,
+    updateCheckEnabled: true,
     updateCheckedAt: 0,
     updateRetryAfterMs: 0,
     latestVersion: "",
@@ -2033,7 +2054,7 @@
     const nextOpen = !$("about-card").classList.contains("open");
     setAboutOpen(nextOpen);
     if (nextOpen) {
-      maybeCheckForUpdates(false);
+      maybeCheckForUpdates(true);
     }
   });
 
@@ -2731,6 +2752,8 @@
       clearCompactPending();
       stopWorkingCompactBtn();
       setCompactBtnStatus("Compact failed", "is-err", 3500, res.error || "Compact failed");
+    } else {
+      beginQuotaSessionForCompact(conv);
     }
   });
 
@@ -2949,6 +2972,8 @@
         state.firedForStep = -1;
         state.firedForCheckpoint = -1;
         setCompactBtnStatus("Compact failed", "is-err", 3500, res.error || "Auto-compact failed");
+      } else {
+        beginQuotaSessionForCompact(conv);
       }
     }, 1000);
   }
@@ -4140,29 +4165,35 @@
         ? lineStart
         : start + 1 + nextPrefix.length;
 
+      let applied = false;
       if (isEmptyItem) {
         editor.setSelectionRange(lineStart, start);
         try {
-          document.execCommand && document.execCommand("insertText", false, "");
+          applied = Boolean(document.execCommand && document.execCommand("insertText", false, ""));
         } catch (_) {}
-        if (editor.value !== expectedVal) {
+        if (!applied || editor.value === val) {
           editor.setRangeText("", lineStart, start, "end");
           editor.dispatchEvent(new Event("input", { bubbles: true }));
+          if (editor.selectionStart !== expectedCaret) {
+            try {
+              editor.setSelectionRange(expectedCaret, expectedCaret);
+            } catch (_) {}
+          }
         }
       } else {
         const insertion = "\n" + nextPrefix;
         try {
-          document.execCommand && document.execCommand("insertText", false, insertion);
+          applied = Boolean(document.execCommand && document.execCommand("insertText", false, insertion));
         } catch (_) {}
-        if (editor.value !== expectedVal) {
+        if (!applied || editor.value === val) {
           editor.setRangeText(insertion, start, end, "end");
           editor.dispatchEvent(new Event("input", { bubbles: true }));
+          if (editor.selectionStart !== expectedCaret) {
+            try {
+              editor.setSelectionRange(expectedCaret, expectedCaret);
+            } catch (_) {}
+          }
         }
-      }
-      if (editor.selectionStart !== expectedCaret) {
-        try {
-          editor.setSelectionRange(expectedCaret, expectedCaret);
-        } catch (_) {}
       }
     });
 
@@ -5949,7 +5980,7 @@
     };
   }
 
-  function startQuotaSession(key, userMessages, activeGroup) {
+  function startQuotaSession(key, userMessages, activeGroup, manualCompactCount) {
     if (state.quotaSessions.size >= 50 && !state.quotaSessions.has(key)) {
       const oldestKey = state.quotaSessions.keys().next().value;
       if (oldestKey !== undefined) state.quotaSessions.delete(oldestKey);
@@ -5957,6 +5988,8 @@
     const baseline = readQuotaSnapshot(state.lastQuota);
     const sess = {
       userMessages,
+      manualCompactCount: Number.isFinite(manualCompactCount) ? manualCompactCount : 0,
+      pendingManualCompactFrom: null,
       activeGroup: activeGroup || "",
       baseline,
       deltas: {
@@ -5971,6 +6004,25 @@
     };
     state.quotaSessions.set(key, sess);
     return sess;
+  }
+
+  function beginQuotaSessionForCompact(conv) {
+    if (!conv) return;
+    const key = convKey(conv);
+    const prev = state.quotaSessions.get(key);
+    const d = currentConv() === conv && state.lastData && state.lastData.status === "ok"
+      ? state.lastData
+      : null;
+    const curMsgs = d ? (Number(d.user_messages) || 0) : (prev ? prev.userMessages : 0);
+    const fromCount = d
+      ? (Number(d.manual_compact_count) || 0)
+      : (prev ? (prev.manualCompactCount || 0) : 0);
+    const activeGroup = (d && d.active_quota_group) || (prev && prev.activeGroup) || "";
+    const sess = startQuotaSession(key, curMsgs, activeGroup, fromCount);
+    sess.pendingManualCompactFrom = fromCount;
+    if (currentConv() === conv && state.lastQuota) {
+      renderQuota(state.lastQuota);
+    }
   }
 
   function updateCurrentQuotaSession(q, isPostTurnForce) {
@@ -6008,6 +6060,7 @@
     const key = convKey(conv);
     if (!d || d.status !== "ok") return false;
     const curMsgs = Number(d.user_messages) || 0;
+    const curCompacts = Number(d.manual_compact_count) || 0;
     const curGroup = d.active_quota_group || "";
     const nowBusy = Boolean(d.is_busy || d.compact_in_flight);
     const prev = state.quotaSessions.get(key);
@@ -6016,11 +6069,13 @@
       const createdAt = d.first_message_at ? Date.parse(d.first_message_at) : NaN;
       const isRecentFirst = Number.isFinite(createdAt) && (Date.now() - createdAt) < 30000;
       if (wasPrevEmptyConv && curMsgs >= 1 && (nowBusy || isRecentFirst)) {
-        startQuotaSession(key, curMsgs, curGroup);
+        startQuotaSession(key, curMsgs, curGroup, curCompacts);
         return true;
       }
       state.quotaSessions.set(key, {
         userMessages: curMsgs,
+        manualCompactCount: curCompacts,
+        pendingManualCompactFrom: null,
         activeGroup: curGroup,
         baseline: null,
         deltas: null,
@@ -6032,11 +6087,36 @@
     }
 
     if (curMsgs > prev.userMessages) {
-      startQuotaSession(key, curMsgs, curGroup || prev.activeGroup);
+      startQuotaSession(key, curMsgs, curGroup || prev.activeGroup, curCompacts);
+      return true;
+    }
+
+    if (curCompacts > prev.manualCompactCount) {
+      if (prev.pendingManualCompactFrom !== null && curCompacts > prev.pendingManualCompactFrom) {
+        prev.manualCompactCount = curCompacts;
+        prev.pendingManualCompactFrom = null;
+        let changed = false;
+        if (curGroup && prev.activeGroup !== curGroup) {
+          prev.activeGroup = curGroup;
+          changed = prev.hasSession;
+        }
+        if (nowBusy && prev.hasSession) {
+          prev.frozen = false;
+          prev.awaitingPostTurn = true;
+        }
+        return changed;
+      }
+      startQuotaSession(key, curMsgs, curGroup || prev.activeGroup, curCompacts);
       return true;
     }
 
     let changed = false;
+    if (curCompacts < prev.manualCompactCount) {
+      prev.manualCompactCount = curCompacts;
+      prev.pendingManualCompactFrom = null;
+    } else if (!nowBusy && prev.pendingManualCompactFrom !== null) {
+      prev.pendingManualCompactFrom = null;
+    }
     if (curGroup && prev.activeGroup !== curGroup) {
       prev.activeGroup = curGroup;
       changed = prev.hasSession;
@@ -6164,6 +6244,30 @@
     }
   }
 
+  function syncUpdateCheckToggle() {
+    const el = $("in-update-check");
+    if (el) {
+      el.checked = Boolean(state.updateCheckEnabled);
+    }
+  }
+
+  $("in-update-check").addEventListener("change", async () => {
+    const enabled = Boolean($("in-update-check").checked);
+    state.updateCheckEnabled = enabled;
+    if (!enabled) {
+      applyUpdateBadge("");
+    }
+    try {
+      await apiFetch("/api/update-state", {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      });
+    } catch (_) {}
+    if (enabled) {
+      maybeCheckForUpdates(true);
+    }
+  });
+
   async function maybeCheckForUpdates(loadStoredFirst) {
     if (state.updateCheckInFlight) return;
     if (loadStoredFirst) {
@@ -6171,12 +6275,20 @@
         const res = await apiFetch("/api/update-state", { method: "GET" });
         if (res.ok) {
           const data = await res.json();
+          state.updateCheckEnabled = data.enabled !== false;
+          syncUpdateCheckToggle();
           state.updateCheckedAt = Number(data.checked_at) || 0;
-          if (data.latest_version) {
+          if (state.updateCheckEnabled && data.latest_version) {
             applyUpdateBadge(data.latest_version);
+          } else if (!state.updateCheckEnabled) {
+            applyUpdateBadge("");
           }
         }
       } catch (_) {}
+    }
+
+    if (!state.updateCheckEnabled) {
+      return;
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
@@ -6604,6 +6716,15 @@
         state.quotaAfterTurnTimer = null;
         triggerForceQuotaNow(true);
       }, 1500);
+    } else if (!nowBusy && d.just_compressed && !state.quotaAfterTurnTimer) {
+      const sess = state.quotaSessions.get(key);
+      if (sess && sess.hasSession && !sess.frozen && !sess.awaitingPostTurn) {
+        sess.awaitingPostTurn = true;
+        state.quotaAfterTurnTimer = setTimeout(() => {
+          state.quotaAfterTurnTimer = null;
+          triggerForceQuotaNow(true);
+        }, 1500);
+      }
     }
     if ((isConvSwitch || quotaSessionChanged) && state.lastQuota) {
       renderQuota(state.lastQuota);
