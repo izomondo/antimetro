@@ -403,6 +403,7 @@ impl StepStatus {
 struct LsLiveCache {
     fetched_at: Option<Instant>,
     running_convs: HashMap<String, bool>,
+    bg_known: bool,
     bg_convs: Vec<String>,
 }
 
@@ -412,12 +413,14 @@ struct QuotaCache {
     last_force_at: Option<Instant>,
     ok: bool,
     json: String,
+    last_good_json: String,
 }
 
 #[derive(Default, Clone, Copy)]
 struct LsLiveConvStatus {
     known: bool,
     is_running: bool,
+    bg_known: bool,
     has_bg_task: bool,
 }
 
@@ -438,6 +441,7 @@ struct AppState {
     ls_live: Arc<Mutex<LsLiveCache>>,
     ls_live_fetch_lock: Arc<Mutex<()>>,
     quota_cache: Arc<Mutex<QuotaCache>>,
+    quota_fetch_lock: Arc<Mutex<()>>,
     last_prune_at: Arc<Mutex<Option<Instant>>>,
     search_gen: Arc<AtomicUsize>,
     done_sound_mp3: Arc<OnceLock<Vec<u8>>>,
@@ -536,6 +540,7 @@ fn main() {
         ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
         ls_live_fetch_lock: Arc::new(Mutex::new(())),
         quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+        quota_fetch_lock: Arc::new(Mutex::new(())),
         last_prune_at: Arc::new(Mutex::new(None)),
         search_gen: Arc::new(AtomicUsize::new(0)),
         done_sound_mp3: Arc::new(OnceLock::new()),
@@ -1346,6 +1351,11 @@ fn handle_post_settings(state: &AppState, body: &[u8]) -> (u16, String) {
         return (400, format!(r#"{{"error":"{}"}}"#, json_escape(msg)));
     }
 
+    let prev_draft = store.draft;
+    let prev_has_pending_draft = store.has_pending_draft;
+    let prev_draft_updated_at = store.draft_updated_at;
+    let prev_chats = if is_draft { None } else { Some((store.chats.clone(), store.chat_order.clone())) };
+
     if is_draft {
         store.draft = next;
         let draft_note_exists =
@@ -1358,6 +1368,14 @@ fn handle_post_settings(state: &AppState, body: &[u8]) -> (u16, String) {
     }
 
     if let Err(e) = save_settings_store(&store) {
+        if is_draft {
+            store.draft = prev_draft;
+            store.has_pending_draft = prev_has_pending_draft;
+            store.draft_updated_at = prev_draft_updated_at;
+        } else if let Some((chats, order)) = prev_chats {
+            store.chats = chats;
+            store.chat_order = order;
+        }
         return (
             500,
             format!(
@@ -2149,17 +2167,25 @@ fn ls_http_request_with_cap(
 
     let mut resp = Vec::with_capacity(init_cap);
     let mut buf = [0u8; 8192];
+    let mut reached_eof = false;
     while resp.len() < max_cap {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => resp.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                if resp.is_empty() {
-                    return Err(format!("LS read failed: {e}"));
-                }
+        let read_len = buf.len().min(max_cap - resp.len());
+        match stream.read(&mut buf[..read_len]) {
+            Ok(0) => {
+                reached_eof = true;
                 break;
             }
+            Ok(n) => resp.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("LS read failed: {e}")),
+        }
+    }
+    if !reached_eof {
+        let mut probe = [0u8; 1];
+        match stream.read(&mut probe) {
+            Ok(0) => {}
+            Ok(_) => return Err("LS response exceeded buffer limit".to_string()),
+            Err(e) => return Err(format!("LS read failed: {e}")),
         }
     }
 
@@ -2311,6 +2337,7 @@ fn cached_ls_live_status(state: &AppState, conv: &str) -> Option<LsLiveConvStatu
     Some(LsLiveConvStatus {
         known: guard.running_convs.contains_key(conv),
         is_running: guard.running_convs.get(conv).copied().unwrap_or(false),
+        bg_known: guard.bg_known,
         has_bg_task: guard.bg_convs.iter().any(|c| c == conv),
     })
 }
@@ -2346,6 +2373,7 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
             let mut guard = lock_unpoisoned(&state.ls_live);
             guard.fetched_at = Some(Instant::now());
             guard.running_convs.clear();
+            guard.bg_known = false;
             guard.bg_convs.clear();
             return LsLiveConvStatus::default();
         }
@@ -2357,7 +2385,7 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
         guard.1 = titles;
     }
 
-    let bg_convs = match post_ls_json_bytes(
+    let (bg_known, bg_convs) = match post_ls_json_bytes(
         host_port,
         csrf,
         "/exa.language_server_pb.LanguageServerService/ListBackgroundTasks",
@@ -2366,9 +2394,9 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
         2 * 1024 * 1024,
     ) {
         Ok((st_bg, bg_bytes)) if (200..=299).contains(&st_bg) && !bg_bytes.is_empty() => {
-            parse_bg_tasks_convs_json(&bg_bytes)
+            (true, parse_bg_tasks_convs_json(&bg_bytes))
         }
-        _ => Vec::new(),
+        _ => (false, Vec::new()),
     };
 
     let known = running_convs.contains_key(conv);
@@ -2387,6 +2415,7 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
         let mut guard = lock_unpoisoned(&state.ls_live);
         guard.fetched_at = Some(Instant::now());
         guard.running_convs = running_convs;
+        guard.bg_known = bg_known;
         guard.bg_convs = bg_convs;
     }
     drop(fetch_guard);
@@ -2398,6 +2427,7 @@ fn resolve_ls_live_status(state: &AppState, conv: &str) -> LsLiveConvStatus {
     LsLiveConvStatus {
         known,
         is_running,
+        bg_known,
         has_bg_task,
     }
 }
@@ -2669,25 +2699,37 @@ fn parse_quota_summary_json(b: &[u8]) -> QuotaSummaryParsed {
     out
 }
 
-fn handle_get_quota(state: &AppState, force: bool) -> String {
-    if let Ok(guard) = state.quota_cache.lock() {
-        let fresh = if force {
-            guard
-                .last_force_at
-                .is_some_and(|ts| ts.elapsed() < Duration::from_millis(800))
-        } else if let Some(ts) = guard.fetched_at {
-            let max_age = if guard.ok {
-                Duration::from_secs(8)
-            } else {
-                Duration::from_secs(15)
-            };
-            ts.elapsed() < max_age
+fn cached_quota_json(state: &AppState, force: bool) -> Option<String> {
+    let guard = lock_unpoisoned(&state.quota_cache);
+    let fresh = if force {
+        guard
+            .last_force_at
+            .is_some_and(|ts| ts.elapsed() < Duration::from_millis(800))
+    } else if let Some(ts) = guard.fetched_at {
+        let max_age = if guard.ok {
+            Duration::from_secs(8)
         } else {
-            false
+            Duration::from_secs(5)
         };
-        if fresh && !guard.json.is_empty() {
-            return guard.json.clone();
-        }
+        ts.elapsed() < max_age
+    } else {
+        false
+    };
+    if fresh && !guard.json.is_empty() {
+        Some(guard.json.clone())
+    } else {
+        None
+    }
+}
+
+fn handle_get_quota(state: &AppState, force: bool) -> String {
+    if let Some(cached) = cached_quota_json(state, force) {
+        return cached;
+    }
+
+    let _fetch_guard = lock_unpoisoned(&state.quota_fetch_lock);
+    if let Some(cached) = cached_quota_json(state, force) {
+        return cached;
     }
 
     let req_body = if force {
@@ -2696,13 +2738,13 @@ fn handle_get_quota(state: &AppState, force: bool) -> String {
         "{}"
     };
 
-    let (ok, json) = match resolve_ls_creds(state) {
+    let (ok, fresh_json) = match resolve_ls_creds(state) {
         Ok((host_port, csrf)) => match post_ls_json_bytes(
             host_port,
             csrf,
             "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
             req_body,
-            Duration::from_secs(5),
+            Duration::from_secs(8),
             512 * 1024,
         ) {
             Ok((status, body_bytes)) if (200..=299).contains(&status) && !body_bytes.is_empty() => {
@@ -2715,16 +2757,24 @@ fn handle_get_quota(state: &AppState, force: bool) -> String {
         Err(_) => (false, r#"{"available":false}"#.to_string()),
     };
 
-    if let Ok(mut guard) = state.quota_cache.lock() {
-        let now = Instant::now();
-        guard.fetched_at = Some(now);
+    let mut guard = lock_unpoisoned(&state.quota_cache);
+    let now = Instant::now();
+    guard.fetched_at = Some(now);
+    guard.ok = ok;
+    if ok {
         if force {
             guard.last_force_at = Some(now);
         }
-        guard.ok = ok;
-        guard.json = json.clone();
+        guard.last_good_json = fresh_json.clone();
+        guard.json = fresh_json.clone();
+        fresh_json
+    } else if !guard.last_good_json.is_empty() {
+        guard.json = guard.last_good_json.clone();
+        guard.last_good_json.clone()
+    } else {
+        guard.json = fresh_json.clone();
+        fresh_json
     }
-    json
 }
 
 fn claim_prune_slot(state: &AppState) -> bool {
@@ -2891,13 +2941,18 @@ fn apply_ls_live_to_summary(
     }
     if ls.is_running || ls.has_bg_task {
         scan.is_busy = true;
-        scan.has_bg_work = ls.has_bg_task;
+        scan.has_bg_work = ls.has_bg_task || (!ls.bg_known && scan.has_bg_work);
         scan.turn_finished = false;
         scan.undo_step_index = None;
-    } else {
+    } else if ls.bg_known {
         scan.is_busy = false;
         scan.has_bg_work = false;
         scan.compact_in_flight = false;
+    } else {
+        scan.compact_in_flight = false;
+        if !scan.has_bg_work {
+            scan.is_busy = false;
+        }
     }
 }
 
@@ -3329,6 +3384,8 @@ fn search_transcript_with_fallback_title(
     let Ok(f) = File::open(path) else {
         return (Vec::new(), 0, None);
     };
+    let file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let effective_cutoff = cutoff.filter(|c| file_size >= c.bytes_len);
     let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut buf = Vec::with_capacity(4096);
     let mut offset: u64 = 0;
@@ -3357,7 +3414,7 @@ fn search_transcript_with_fallback_title(
         let Some((step_index, kind, created_at, content_pos)) = parse_search_line(trimmed) else {
             continue;
         };
-        if cutoff.is_some_and(|c| line_end <= c.bytes_len && step_index > c.max_step) {
+        if effective_cutoff.is_some_and(|c| line_end <= c.bytes_len && step_index > c.max_step) {
             continue;
         }
 
@@ -3970,9 +4027,10 @@ fn update_chat_scan(
     }
     let st = guard.entry(conv.to_string()).or_default();
 
-    if file_size < st.offset || st.cutoff_applied != cutoff {
+    let effective_cutoff = cutoff.filter(|c| file_size >= c.bytes_len);
+    if file_size < st.offset || st.cutoff_applied != effective_cutoff {
         *st = ChatScanState {
-            cutoff_applied: cutoff,
+            cutoff_applied: effective_cutoff,
             ..Default::default()
         };
     }
@@ -3985,7 +4043,7 @@ fn update_chat_scan(
     };
     if st.offset > 0 && f.seek(SeekFrom::Start(st.offset)).is_err() {
         *st = ChatScanState {
-            cutoff_applied: cutoff,
+            cutoff_applied: effective_cutoff,
             ..Default::default()
         };
         let _ = f.seek(SeekFrom::Start(0));
@@ -4018,7 +4076,7 @@ fn update_chat_scan(
         let Some(m) = parse_line(trimmed) else {
             continue;
         };
-        if cutoff.is_some_and(|c| line_end <= c.bytes_len && m.step_index > c.max_step) {
+        if effective_cutoff.is_some_and(|c| line_end <= c.bytes_len && m.step_index > c.max_step) {
             continue;
         }
         push_step_to_scan(st, m);
@@ -5315,6 +5373,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -5395,6 +5454,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -5595,6 +5655,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -5686,14 +5747,21 @@ mod tests {
         sum_final.is_busy = true;
         sum_final.has_bg_work = true;
         sum_final.compact_in_flight = true;
-        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, has_bg_task: false }, true);
+        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, bg_known: true, has_bg_task: false }, true);
         assert!(!sum_final.is_busy);
         assert!(!sum_final.has_bg_work);
         assert!(!sum_final.compact_in_flight);
 
+        // If ListBackgroundTasks failed (bg_known = false), transcript bg_work stays protected
+        sum_final.is_busy = true;
+        sum_final.has_bg_work = true;
+        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, bg_known: false, has_bg_task: false }, true);
+        assert!(sum_final.is_busy);
+        assert!(sum_final.has_bg_work);
+
         // Live LS background task forces busy state & hides Undo
         sum_final.undo_step_index = Some(3);
-        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, has_bg_task: true }, true);
+        apply_ls_live_to_summary(&mut sum_final, LsLiveConvStatus { known: true, is_running: false, bg_known: true, has_bg_task: true }, true);
         assert!(sum_final.is_busy);
         assert!(sum_final.has_bg_work);
         assert_eq!(sum_final.undo_step_index, None);
@@ -5796,6 +5864,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -5858,6 +5927,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -5943,6 +6013,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -6069,6 +6140,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -6172,6 +6244,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -6275,6 +6348,7 @@ mod tests {
             ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
             ls_live_fetch_lock: Arc::new(Mutex::new(())),
             quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
             last_prune_at: Arc::new(Mutex::new(None)),
             search_gen: Arc::new(AtomicUsize::new(0)),
             done_sound_mp3: Arc::new(OnceLock::new()),
@@ -6290,6 +6364,93 @@ mod tests {
         assert!(resp.contains(r#""context_tokens":205000"#));
         assert!(resp.contains(r#""checkpoint_count":0"#));
         assert!(resp.contains(r#""undo_step_index":null"#));
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_cache_preserves_last_good_on_transient_ls_error() {
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(2).flatten().enumerate() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let (status, body) = if idx == 0 {
+                    (
+                        "200 OK",
+                        r#"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Weekly limit","remainingFraction":0.8,"resetTime":""},{"displayName":"5h limit","remainingFraction":0.95,"resetTime":""}]}]}}"#,
+                    )
+                } else {
+                    ("503 Service Unavailable", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.0 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let dir = env::temp_dir().join(format!("antimetro_test_quota_keep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state = AppState {
+            app_data: dir.clone(),
+            notes_dir: dir.join("notes"),
+            token: None,
+            default_conv: None,
+            ls_address: Some(format!("127.0.0.1:{}", addr.port())),
+            csrf_token: Some("test-csrf".to_string()),
+            preload_js: String::new(),
+            settings: Arc::new(Mutex::new(SettingsStore {
+                chats: HashMap::new(),
+                chat_order: Vec::new(),
+                draft: Settings::default(),
+                draft_updated_at: 0,
+                draft_epoch: 1,
+                has_pending_draft: false,
+                cutoffs: HashMap::new(),
+                cutoff_order: Vec::new(),
+                auto_update_check: true,
+                update_checked_at: 0,
+                latest_version: String::new(),
+                rev: 1,
+                path: dir.join("settings.json"),
+            })),
+            notes_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            scans: Arc::new(Mutex::new(HashMap::new())),
+            chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
+            ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
+            quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
+            last_prune_at: Arc::new(Mutex::new(None)),
+            search_gen: Arc::new(AtomicUsize::new(0)),
+            done_sound_mp3: Arc::new(OnceLock::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let first = handle_get_quota(&state, false);
+        assert!(first.contains(r#""available":true"#));
+        assert!(first.contains(r#""pct":80"#));
+
+        // Simulate cache expiry before transient LS error
+        {
+            let mut g = state.quota_cache.lock().unwrap();
+            g.fetched_at = None;
+            g.last_force_at = None;
+        }
+        let second = handle_get_quota(&state, true);
+        assert!(second.contains(r#""available":true"#));
+        assert!(second.contains(r#""pct":80"#));
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);

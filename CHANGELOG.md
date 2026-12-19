@@ -4,6 +4,29 @@ Track new features, improvements, and bug fixes in **Antimetro** for Google Anti
 
 ---
 
+## v1.5.5
+
+**December 19, 2026**
+
+### Reliable Quota Tracking & Late Billing Catch-Up, Large Notes Save Fix, and Antigravity 2.42.0
+
+This maintenance release hardens **Quota** ring stability against transient Language Server delays and delayed quota updates after short turns, fixes saving large **Notes** (`> 64 KB`) when switching tabs or minimizing, prevents accidental update checks when the local state endpoint is unreachable, and updates compatibility for **Antigravity App 2.0 (v2.42.0)**. It includes **2 improvements** and **5 fixes**.
+
+### Improvements (2)
+
+- **Single-flight quota refresh & resilient quota cache:** Concurrent `/api/quota` requests across open tabs are now serialized behind a dedicated lock (`quota_fetch_lock`) with an 8-second LS timeout, preserving the last known valid quota snapshot during transient backend hiccups so quota rings never disappear mid-turn.
+- **Antigravity 2.42.0 compatibility & safer installers:** Verified compatibility with **Antigravity App 2.0 (v2.42.0)**, switched Unix installers to atomic binary replacement (`mv -f`), added error checks to `Install.bat`, and scoped GitHub Release workflow write permissions strictly to the `release` job.
+
+### Fixes (5)
+
+- **Fixed missing per-session quota deltas after short turns and delayed billing:** Post-turn quota refresh now waits `2.5s`, schedules one follow-up `forceRefresh` (`+8s`) if billing has not updated yet, keeps a same-chat late-arrival window (`65s` when no spend was recorded yet) so delayed quota drops still update the `-N%` delta instead of silently changing the ring, triggers on fast turns that finish between polls, starts cleanly on the first prompt of a brand-new chat, and resets message tracking downward after undo.
+- **Fixed saving Notes larger than 64 KB on tab hide/close:** Removed `keepalive: true` on `visibilitychange` and limited `pagehide` `keepalive` payloads to `<= 60 KB` so Chromium's 64 KB `keepalive` cap no longer rejects saves for notes up to `256 KB`.
+- **Fixed update-check opt-out bypass on transient local error:** If `/api/update-state` fails to load on startup, Antimetro now aborts the check instead of falling back to enabled and contacting GitHub.
+- **Fixed Auto-compact rollback & Search note titles:** Failed `/api/settings` writes now roll back both in-memory store and UI controls, and current-chat notes in global **Search** display the real chat title when available.
+- **Hardened LS stream parsing & background-task protection:** Truncated or timed-out Language Server reads now fail cleanly instead of returning partial payloads, a failed `ListBackgroundTasks` call no longer clears active background-task status from the transcript, and `RevertCutoff` auto-clears if a transcript is truncated.
+
+---
+
 ## v1.5.4
 
 **December 9, 2026**

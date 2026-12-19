@@ -1777,10 +1777,10 @@
       <div class="about-collapsible-inner">
         <div class="about-card-box">
           <div class="about-head">
-            <span class="about-title">Antimetro v1.5.4</span>
+            <span class="about-title">Antimetro v1.5.5</span>
             <span class="about-author">by izomondo</span>
           </div>
-          <div class="about-compat">Tested on Antigravity 2.39.0</div>
+          <div class="about-compat">Tested on Antigravity 2.42.0</div>
           <div class="about-toggle-row">
             <label class="about-toggle-label" for="in-update-check" data-tip="Check GitHub Releases once every 24h">Auto-check updates</label>
             <label class="switch">
@@ -1877,7 +1877,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
-  const APP_VERSION = "1.5.4";
+  const APP_VERSION = "1.5.5";
   const UPDATE_CHECK_INTERVAL_SEC = 86400;
   const GITHUB_LATEST_API = "https://api.github.com/repos/izomondo/antimetro/releases/latest";
   const GITHUB_RELEASES_URL = "https://github.com/izomondo/antimetro/releases/latest";
@@ -1895,7 +1895,7 @@
     pollGen: 0,
     settingsLoadedForConv: null,
     settingsDirty: false,
-    settingsSaving: false,
+    settingsSavingCount: 0,
     pinDragging: false,
     pinDrag: null,
     noteDragging: false,
@@ -1911,8 +1911,9 @@
     quotaTimer: null,
     quotaActiveTimer: null,
     quotaAfterTurnTimer: null,
+    quotaSettleTimer: null,
     lastQuotaForceAt: 0,
-    pendingQuotaForce: false,
+    pendingQuotaForce: "",
     lastQuotaTokens: -1,
     lastQuotaConv: "",
     quotaSessions: new Map(),
@@ -2465,6 +2466,7 @@
 
   async function saveAutoSettings(targetConv) {
     const conv = targetConv !== undefined ? targetConv : currentConv();
+    const prevSettings = { ...state.settings };
     const kVal = normalizedThresholdInput();
     $("in-at").value = kVal;
     syncThresholdWidth();
@@ -2477,7 +2479,17 @@
     state.settings.auto_compact_threshold = threshold;
     updateAutoPin(false);
 
-    state.settingsSaving = true;
+    const restoreOnError = () => {
+      if (currentConv() === conv && !state.settingsDirty && !state.pinDragging) {
+        state.settings = prevSettings;
+        $("in-auto").checked = Boolean(prevSettings.auto_compact_enabled);
+        $("in-at").value = Math.round((prevSettings.auto_compact_threshold || 250000) / 1000);
+        syncThresholdWidth();
+        updateAutoPin(false);
+      }
+    };
+
+    state.settingsSavingCount += 1;
     try {
       const res = await apiFetch("/api/settings", {
         method: "POST",
@@ -2489,6 +2501,7 @@
       });
       const data = await res.json();
       if (!res.ok || data.error) {
+        restoreOnError();
         setCompactBtnStatus("Save failed", "is-err", 3000, data.error || "Failed to save");
         return;
       }
@@ -2503,9 +2516,10 @@
         }
       }
     } catch (e) {
+      restoreOnError();
       setCompactBtnStatus("Save failed", "is-err", 3000, "Connection lost");
     } finally {
-      state.settingsSaving = false;
+      state.settingsSavingCount = Math.max(0, state.settingsSavingCount - 1);
     }
   }
 
@@ -3571,11 +3585,13 @@
     if (key === DRAFT_KEY && state.notes.draftEpoch !== null) {
       bodyObj.draft_epoch = state.notes.draftEpoch;
     }
+    const bodyStr = JSON.stringify(bodyObj);
+    const useKeepalive = Boolean(keepalive) && bodyStr.length <= 60000;
     try {
       const res = await apiFetch("/api/notes", {
         method: "POST",
-        keepalive: Boolean(keepalive),
-        body: JSON.stringify(bodyObj),
+        keepalive: useKeepalive,
+        body: bodyStr,
       });
       if (!res.ok) {
         let serverMsg = "";
@@ -3589,7 +3605,7 @@
         throw err;
       }
       let resData = null;
-      if (!keepalive) {
+      if (!useKeepalive) {
         try {
           resData = await res.json();
         } catch (_) {}
@@ -5414,11 +5430,11 @@
     return (start > 0 ? "…" : "") + text.slice(start, end).trim() + (end < text.length ? "…" : "");
   }
 
-  function searchLocalNotes(query) {
+  function searchLocalNotes(query, resolvedTitle) {
     const terms = parseQueryTerms(query);
     if (terms.length === 0) return [];
     const conv = currentConv();
-    const curTitle = state.lastData && state.lastData.chat_title ? state.lastData.chat_title : "Current chat";
+    const curTitle = resolvedTitle || (state.lastData && state.lastData.chat_title) || "Current chat";
     const matches = [];
     for (const card of state.notes.cards) {
       const txt = (card.text || "").trim();
@@ -5476,8 +5492,9 @@
       return;
     }
 
-    const localNotes = searchLocalNotes(query);
     const serverResults = Array.isArray(state.search.results) ? state.search.results : [];
+    const currentFromServer = serverResults.find((r) => r && r.is_current && r.chat_title);
+    const localNotes = searchLocalNotes(query, currentFromServer ? currentFromServer.chat_title : "");
     const combined = localNotes.concat(serverResults);
     combined.sort((a, b) => {
       const ra = typeof a.rank === "number" ? a.rank : 2;
@@ -5980,7 +5997,42 @@
     };
   }
 
+  function cancelQuotaTurnTimers() {
+    if (state.quotaActiveTimer) {
+      clearTimeout(state.quotaActiveTimer);
+      state.quotaActiveTimer = null;
+    }
+    if (state.quotaAfterTurnTimer) {
+      clearTimeout(state.quotaAfterTurnTimer);
+      state.quotaAfterTurnTimer = null;
+    }
+    if (state.quotaSettleTimer) {
+      clearTimeout(state.quotaSettleTimer);
+      state.quotaSettleTimer = null;
+    }
+  }
+
+  function quotaSessionHasSpent(sess) {
+    if (!sess || !sess.deltas) return false;
+    return ["gw", "gh", "ow", "oh"].some(
+      (k) => typeof sess.deltas[k] === "number" && sess.deltas[k] < 0
+    );
+  }
+
+  function sealQuotaSession(key) {
+    if (!key) return;
+    const sess = state.quotaSessions.get(key);
+    if (!sess || !sess.hasSession) return;
+    sess.awaitingPostTurn = false;
+    sess.frozen = true;
+    sess.graceUntil = 0;
+  }
+
   function startQuotaSession(key, userMessages, activeGroup, manualCompactCount) {
+    if (state.quotaSettleTimer) {
+      clearTimeout(state.quotaSettleTimer);
+      state.quotaSettleTimer = null;
+    }
     if (state.quotaSessions.size >= 50 && !state.quotaSessions.has(key)) {
       const oldestKey = state.quotaSessions.keys().next().value;
       if (oldestKey !== undefined) state.quotaSessions.delete(oldestKey);
@@ -6001,6 +6053,7 @@
       hasSession: true,
       frozen: false,
       awaitingPostTurn: false,
+      graceUntil: 0,
     };
     state.quotaSessions.set(key, sess);
     return sess;
@@ -6025,13 +6078,16 @@
     }
   }
 
-  function updateCurrentQuotaSession(q, isPostTurnForce) {
+  function updateCurrentQuotaSession(q, settleMode) {
     if (!q || !q.available) return;
     const key = convKey(currentConv());
     const sess = state.quotaSessions.get(key);
-    if (!sess || !sess.hasSession || sess.frozen) return;
+    if (!sess || !sess.hasSession) return;
+    const inGrace = Boolean(sess.frozen && sess.graceUntil && Date.now() <= sess.graceUntil);
+    if (sess.frozen && !inGrace) return;
 
     const snap = readQuotaSnapshot(q);
+    let sawMoreSpend = false;
     for (const k of ["gw", "gh", "ow", "oh"]) {
       const cur = snap[k];
       if (cur === null) continue;
@@ -6042,16 +6098,41 @@
         sess.baseline[k] = cur;
         sess.deltas[k] = 0;
       } else {
-        sess.deltas[k] = cur - sess.baseline[k];
+        const nextDelta = cur - sess.baseline[k];
+        if (nextDelta < (sess.deltas[k] || 0)) {
+          sawMoreSpend = true;
+        }
+        sess.deltas[k] = nextDelta;
       }
     }
 
-    if (isPostTurnForce) {
+    const spent = quotaSessionHasSpent(sess);
+    if (inGrace) {
+      if (sawMoreSpend || spent) {
+        sess.graceUntil = 0;
+      }
+      return;
+    }
+
+    if (settleMode === "post-first" || settleMode === "post-final") {
       const d = state.lastData;
       const idle = !d || (!d.is_busy && !d.compact_in_flight && !d.has_bg_work);
-      if (idle && !state.quotaActiveTimer && !state.quotaAfterTurnTimer) {
-        sess.awaitingPostTurn = false;
-        sess.frozen = true;
+      if (idle && !state.quotaActiveTimer && !state.quotaAfterTurnTimer && !state.quotaSettleTimer) {
+        if (settleMode === "post-first" && !spent) {
+          state.quotaSettleTimer = setTimeout(() => {
+            state.quotaSettleTimer = null;
+            if (convKey(currentConv()) !== key) return;
+            const curD = state.lastData;
+            const stillIdle = !curD || (!curD.is_busy && !curD.compact_in_flight && !curD.has_bg_work);
+            if (stillIdle) {
+              triggerForceQuotaNow("post-final");
+            }
+          }, 8000);
+        } else {
+          sess.awaitingPostTurn = false;
+          sess.frozen = true;
+          sess.graceUntil = spent ? (Date.now() + 25000) : (Date.now() + 65000);
+        }
       }
     }
   }
@@ -6068,7 +6149,7 @@
     if (!prev) {
       const createdAt = d.first_message_at ? Date.parse(d.first_message_at) : NaN;
       const isRecentFirst = Number.isFinite(createdAt) && (Date.now() - createdAt) < 30000;
-      if (wasPrevEmptyConv && curMsgs >= 1 && (nowBusy || isRecentFirst)) {
+      if ((wasPrevEmptyConv && curMsgs >= 1 && (nowBusy || isRecentFirst)) || (curMsgs === 1 && isRecentFirst)) {
         startQuotaSession(key, curMsgs, curGroup, curCompacts);
         return true;
       }
@@ -6082,6 +6163,7 @@
         hasSession: false,
         frozen: true,
         awaitingPostTurn: false,
+        graceUntil: 0,
       });
       return false;
     }
@@ -6089,6 +6171,10 @@
     if (curMsgs > prev.userMessages) {
       startQuotaSession(key, curMsgs, curGroup || prev.activeGroup, curCompacts);
       return true;
+    }
+
+    if (curMsgs < prev.userMessages) {
+      prev.userMessages = curMsgs;
     }
 
     if (curCompacts > prev.manualCompactCount) {
@@ -6102,6 +6188,7 @@
         }
         if (nowBusy && prev.hasSession) {
           prev.frozen = false;
+          prev.graceUntil = 0;
           prev.awaitingPostTurn = true;
         }
         return changed;
@@ -6123,6 +6210,7 @@
     }
     if (nowBusy && prev.hasSession) {
       prev.frozen = false;
+      prev.graceUntil = 0;
       prev.awaitingPostTurn = true;
     }
     return changed;
@@ -6273,18 +6361,19 @@
     if (loadStoredFirst) {
       try {
         const res = await apiFetch("/api/update-state", { method: "GET" });
-        if (res.ok) {
-          const data = await res.json();
-          state.updateCheckEnabled = data.enabled !== false;
-          syncUpdateCheckToggle();
-          state.updateCheckedAt = Number(data.checked_at) || 0;
-          if (state.updateCheckEnabled && data.latest_version) {
-            applyUpdateBadge(data.latest_version);
-          } else if (!state.updateCheckEnabled) {
-            applyUpdateBadge("");
-          }
+        if (!res.ok) return;
+        const data = await res.json();
+        state.updateCheckEnabled = data.enabled !== false;
+        syncUpdateCheckToggle();
+        state.updateCheckedAt = Number(data.checked_at) || 0;
+        if (state.updateCheckEnabled && data.latest_version) {
+          applyUpdateBadge(data.latest_version);
+        } else if (!state.updateCheckEnabled) {
+          applyUpdateBadge("");
         }
-      } catch (_) {}
+      } catch (_) {
+        return;
+      }
     }
 
     if (!state.updateCheckEnabled) {
@@ -6312,6 +6401,7 @@
         method: "GET",
         cache: "no-store",
         credentials: "omit",
+        referrerPolicy: "no-referrer",
         headers: { Accept: "application/vnd.github+json" },
       };
       if (aborter) opts.signal = aborter.signal;
@@ -6352,9 +6442,9 @@
   if (quotaChannel) {
     quotaChannel.onmessage = (ev) => {
       const q = ev && ev.data;
-      if (q && typeof q === "object") {
+      if (q && typeof q === "object" && q.available) {
         state.lastQuota = q;
-        updateCurrentQuotaSession(q, false);
+        updateCurrentQuotaSession(q, "normal");
         renderQuota(q);
       }
     };
@@ -6464,18 +6554,19 @@
     return expired.join("|");
   }
 
-  function triggerForceQuotaNow(isPostTurn) {
+  function triggerForceQuotaNow(settleMode) {
     if (state.quotaActiveTimer) {
       clearTimeout(state.quotaActiveTimer);
       state.quotaActiveTimer = null;
     }
+    const mode = settleMode || "normal";
     if (document.hidden) {
-      state.pendingQuotaForce = true;
+      state.pendingQuotaForce = mode;
       return;
     }
-    state.pendingQuotaForce = false;
+    state.pendingQuotaForce = "";
     state.lastQuotaForceAt = Date.now();
-    fetchQuota(true, Boolean(isPostTurn));
+    fetchQuota(true, mode);
   }
 
   function needsExpiredQuotaForce(q) {
@@ -6488,14 +6579,17 @@
     return "";
   }
 
-  async function fetchQuota(force, isPostTurnForce) {
+  async function fetchQuota(force, settleMode) {
     try {
       const url = force ? "/api/quota?force=1" : "/api/quota";
       const res = await apiFetch(url, { method: "GET" });
       if (!res.ok) return;
       const data = await res.json();
+      if ((!data || !data.available) && state.lastQuota && state.lastQuota.available) {
+        return;
+      }
       state.lastQuota = data;
-      updateCurrentQuotaSession(data, Boolean(isPostTurnForce));
+      updateCurrentQuotaSession(data, settleMode || "normal");
       renderQuota(data);
       if (quotaChannel && data && data.available) {
         try {
@@ -6509,7 +6603,7 @@
           state.lastExpiredResetForceKey = expKey;
           state.lastExpiredResetForceAt = now;
           state.lastQuotaForceAt = now;
-          await fetchQuota(true);
+          await fetchQuota(true, "normal");
         }
       }
     } catch (_) {
@@ -6541,9 +6635,14 @@
     const key = convKey(conv);
     const isConvSwitch = state.settingsLoadedForConv !== key;
     const isNewConv = state.anim.conv !== key;
-    if (isConvSwitch && state.settingsLoadedForConv !== null && hasPendingSettingsChange()) {
-      const prevConv = state.settingsLoadedForConv === DRAFT_KEY ? "" : state.settingsLoadedForConv;
-      saveAutoSettings(prevConv);
+    const prevLoadedKey = state.settingsLoadedForConv;
+    if (isConvSwitch && prevLoadedKey !== null) {
+      sealQuotaSession(prevLoadedKey);
+      cancelQuotaTurnTimers();
+      if (hasPendingSettingsChange()) {
+        const prevConv = prevLoadedKey === DRAFT_KEY ? "" : prevLoadedKey;
+        saveAutoSettings(prevConv);
+      }
     }
     state.lastData = d;
     if (d.settings) {
@@ -6556,7 +6655,7 @@
       } else if (!state.pinDragging) {
         state.settings = d.settings;
       }
-      if (isConvSwitch || (!state.pinDragging && !state.settingsDirty && !state.settingsSaving && document.activeElement !== $("in-at"))) {
+      if (isConvSwitch || (!state.pinDragging && !state.settingsDirty && state.settingsSavingCount === 0 && document.activeElement !== $("in-at"))) {
         $("in-auto").checked = Boolean(d.settings.auto_compact_enabled);
         $("in-at").value = Math.round((d.settings.auto_compact_threshold || 250000) / 1000);
         syncThresholdWidth();
@@ -6577,6 +6676,10 @@
     }
 
     if (d.status !== "ok") {
+      state.lastQuotaConv = "";
+      state.lastQuotaTokens = -1;
+      state.wasBusy = false;
+      cancelQuotaTurnTimers();
       applyActiveQuotaGroup("");
       if (isConvSwitch && state.lastQuota) {
         renderQuota(state.lastQuota);
@@ -6680,22 +6783,19 @@
       state.wasBusy = false;
       state.lastQuotaConv = conv;
       state.lastQuotaTokens = tokens;
-      if (state.quotaActiveTimer) {
-        clearTimeout(state.quotaActiveTimer);
-        state.quotaActiveTimer = null;
-      }
+      cancelQuotaTurnTimers();
     } else {
       state.lastQuotaConv = conv;
       if (nowBusy && tokens !== state.lastQuotaTokens) {
         state.lastQuotaTokens = tokens;
         const elapsed = Date.now() - state.lastQuotaForceAt;
         if (elapsed >= 15000) {
-          triggerForceQuotaNow(false);
+          triggerForceQuotaNow("normal");
         } else if (!state.quotaActiveTimer) {
           state.quotaActiveTimer = setTimeout(() => {
             state.quotaActiveTimer = null;
             if (state.lastData && (state.lastData.is_busy || state.lastData.compact_in_flight)) {
-              triggerForceQuotaNow(false);
+              triggerForceQuotaNow("normal");
             }
           }, Math.max(250, 15000 - elapsed));
         }
@@ -6703,27 +6803,23 @@
     }
     if (state.wasBusy && !nowBusy) {
       state.lastQuotaTokens = tokens;
-      if (state.quotaActiveTimer) {
-        clearTimeout(state.quotaActiveTimer);
-        state.quotaActiveTimer = null;
-      }
+      cancelQuotaTurnTimers();
       const sess = state.quotaSessions.get(key);
       if (sess && sess.hasSession) {
         sess.awaitingPostTurn = true;
       }
-      if (state.quotaAfterTurnTimer) clearTimeout(state.quotaAfterTurnTimer);
       state.quotaAfterTurnTimer = setTimeout(() => {
         state.quotaAfterTurnTimer = null;
-        triggerForceQuotaNow(true);
-      }, 1500);
-    } else if (!nowBusy && d.just_compressed && !state.quotaAfterTurnTimer) {
+        triggerForceQuotaNow("post-first");
+      }, 2500);
+    } else if (!nowBusy && (d.just_compressed || quotaSessionChanged) && !state.quotaAfterTurnTimer && !state.quotaSettleTimer) {
       const sess = state.quotaSessions.get(key);
       if (sess && sess.hasSession && !sess.frozen && !sess.awaitingPostTurn) {
         sess.awaitingPostTurn = true;
         state.quotaAfterTurnTimer = setTimeout(() => {
           state.quotaAfterTurnTimer = null;
-          triggerForceQuotaNow(true);
-        }, 1500);
+          triggerForceQuotaNow("post-first");
+        }, 2500);
       }
     }
     if ((isConvSwitch || quotaSessionChanged) && state.lastQuota) {
@@ -6780,7 +6876,7 @@
 
   window.addEventListener("focus", () => {
     if (state.pendingQuotaForce) {
-      triggerForceQuotaNow(true);
+      triggerForceQuotaNow(state.pendingQuotaForce);
     } else {
       fetchQuota(false);
     }
@@ -6812,12 +6908,12 @@
         setAboutOpen(false);
       }
       commitSettingsIfNeeded();
-      flushNoteSave({ keepalive: true });
+      flushNoteSave();
     } else if (state.timer) {
       clearTimeout(state.timer);
       poll();
       if (state.pendingQuotaForce) {
-        triggerForceQuotaNow(true);
+        triggerForceQuotaNow(state.pendingQuotaForce);
       } else {
         fetchQuota(false);
       }

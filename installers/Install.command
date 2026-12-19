@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "==================================================="
-echo "  Installing Antimetro v1.5.4 for Antigravity 2.0"
+echo "  Installing Antimetro v1.5.5 for Antigravity 2.0"
 echo "==================================================="
 echo ""
 
@@ -14,15 +14,18 @@ BIN_DST="${SIDECAR_DIR}/antimetro"
 
 if [ ! -f "${SRC_DIR}/antimetro" ]; then
   echo "[ERROR] 'antimetro' binary not found next to this script."
-  read -r -p "Press Enter to exit..."
+  if [ -t 0 ]; then
+    read -r -p "Press Enter to exit..."
+  fi
   exit 1
 fi
 
 mkdir -p "${SIDECAR_DIR}" "${ASSETS_DIR}"
 pkill -f "${BIN_DST}" 2>/dev/null || true
 
-cp "${SRC_DIR}/antimetro" "${BIN_DST}"
-chmod +x "${BIN_DST}"
+cp "${SRC_DIR}/antimetro" "${BIN_DST}.tmp"
+chmod +x "${BIN_DST}.tmp"
+mv -f "${BIN_DST}.tmp" "${BIN_DST}"
 xattr -d com.apple.quarantine "${BIN_DST}" 2>/dev/null || true
 cp "${SRC_DIR}/logo.svg" "${ASSETS_DIR}/logo.svg"
 
@@ -33,7 +36,7 @@ cat > "${PLUGIN_DIR}/plugin.json" <<'EOF'
 {
   "name": "antimetro",
   "displayName": "Antimetro",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "description": "Live context token meter, model quota rings, smart auto-compact, per-chat notes, and instant cross-chat search for Antigravity App 2.0.",
   "logo": "assets/logo.svg",
   "author": {
@@ -70,7 +73,7 @@ cat > "${SIDECAR_DIR}/sidecar.json" <<EOF
 }
 EOF
 
-echo "[OK] Antimetro v1.5.4 has been installed!"
+echo "[OK] Antimetro v1.5.5 has been installed!"
 echo ""
 echo "First-time install: fully restart Antigravity and open Antimetro in the right Side Panel."
 echo "Updating an existing install: just reopen the Antimetro tab."

@@ -2,7 +2,7 @@
 
 **Live token meter, model quota rings, smart auto-compact, per-chat notes, and instant search for Antigravity App 2.0.**
 
-Tested on **Antigravity App 2.0 (v2.39.0)** · Pure **Rust** (`0` external crates, ~690 KB) · By **[izomondo](https://izomondo.com)**
+Tested on **Antigravity App 2.0 (v2.42.0)** · Pure **Rust** (`0` external crates, ~690 KB) · By **[izomondo](https://izomondo.com)**
 
 <table>
   <tr>
@@ -51,10 +51,10 @@ Once a chat passes **150K–200K tokens**:
 ## Easy Installation (No Rust Required)
 
 1. Download the archive for your OS from **[Releases](https://github.com/izomondo/antimetro/releases)**:
-   - **Windows (x64):** `Antimetro-v1.5.4-Windows-x64.zip`
-   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.4-macOS-arm64.zip`
-   - **macOS (Intel):** `Antimetro-v1.5.4-macOS-x64.zip`
-   - **Linux (x64):** `Antimetro-v1.5.4-Linux-x64.tar.gz`
+   - **Windows (x64):** `Antimetro-v1.5.5-Windows-x64.zip`
+   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.5-macOS-arm64.zip`
+   - **macOS (Intel):** `Antimetro-v1.5.5-macOS-x64.zip`
+   - **Linux (x64):** `Antimetro-v1.5.5-Linux-x64.tar.gz`
 2. Unpack and run the installer:
    - **Windows:** Double-click **`Install.bat`** (if Windows SmartScreen asks, click *More info → Run anyway* — release binaries are unsigned and built publicly via GitHub Actions).
    - **macOS:** Double-click **`Install.command`** (if macOS asks, allow it in *System Settings → Privacy & Security*).
