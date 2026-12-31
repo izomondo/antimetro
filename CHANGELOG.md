@@ -4,6 +4,27 @@ Track new features, improvements, and bug fixes in **Antimetro** for Google Anti
 
 ---
 
+## v1.5.6
+
+**December 31, 2026**
+
+### Chat Export to Markdown, Reliable Quota Reset & Session Delta Fixes, and Antigravity 2.43.1
+
+This update adds one-click **Export chat** to Markdown directly from the info card, fixes three quota tracking issues (missing session deltas at turn end, incomplete weekly deductions on delayed billing, and sluggish 5-hour quota reset updates), and verifies compatibility with **Antigravity App 2.0 (v2.43.1)**. It includes **2 improvements** and **3 fixes**.
+
+### Improvements (2)
+
+- **Export chat to Markdown:** Added an **Export chat** button right next to **Your messages** that exports user prompts and assistant replies (respecting branch rewinds, `/compact` filtering, and undone compactions) in clean English Markdown via a native Save As dialog defaulting to your Downloads folder.
+- **Antigravity 2.43.1 compatibility:** Verified compatibility and updated **About** metadata for **Antigravity App 2.0 (v2.43.1)**.
+
+### Fixes (3)
+
+- **Fixed sluggish 5-hour quota reset updates:** Scheduled a targeted `forceRefresh` timer right after any non-full quota bucket's `reset_time` expires and replaced the 5-minute retry lockout with progressive short retries (`5s`, `15s`, `30s`, `60s`) until the backend rolls over.
+- **Fixed incomplete per-session weekly quota deductions:** Post-turn quota refresh now always runs its follow-up settle checks (`+2.5s`, `+10.5s`, `+22.5s`) even after `5h` already drops, and tracks background tasks finishing so late weekly billing drops (`-2%` instead of `-1%`) are captured accurately.
+- **Fixed disappearing per-session quota deltas at turn end:** Added monotonic quota snapshot sequencing (`seq`), guarded negative session deltas against stale cross-tab snapshots unless `reset_time` actually advances, and persisted per-chat session deltas in `sessionStorage` across panel reloads.
+
+---
+
 ## v1.5.5
 
 **December 19, 2026**

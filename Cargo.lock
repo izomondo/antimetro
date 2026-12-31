@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "antimetro"
-version = "1.5.5"
+version = "1.5.6"

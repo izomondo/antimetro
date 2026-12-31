@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -412,6 +413,7 @@ struct QuotaCache {
     fetched_at: Option<Instant>,
     last_force_at: Option<Instant>,
     ok: bool,
+    seq: u64,
     json: String,
     last_good_json: String,
 }
@@ -1115,6 +1117,16 @@ fn handle_client(mut stream: TcpStream, state: &AppState) {
             }
             ("POST", "/api/undo-compact") => {
                 let (status, body) = handle_post_undo_compact(state, &req_body);
+                send_response(
+                    &mut stream,
+                    status,
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    keep_alive,
+                );
+            }
+            ("POST", "/api/export-chat") => {
+                let (status, body) = handle_post_export_chat(state, &req_body);
                 send_response(
                     &mut stream,
                     status,
@@ -1939,6 +1951,454 @@ fn handle_post_undo_compact(state: &AppState, body: &[u8]) -> (u16, String) {
     }
 }
 
+struct ChatExportEntry {
+    step_index: u64,
+    is_user: bool,
+    time: String,
+    text: String,
+}
+
+enum SaveDialogOutcome {
+    SavedPath(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+fn format_export_timestamp(ts: &str) -> String {
+    let trimmed = ts.trim();
+    let b = trimmed.as_bytes();
+    if b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return format!("{} {}", &trimmed[0..10], &trimmed[11..19]);
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_export_filename(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | '*' | '?' | ':' | '"' | '<' | '>' | '|') || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_matches(|c| c == '.' || c == ' ');
+    let truncated_raw = truncate_chars(trimmed, 120);
+    let truncated = truncated_raw.trim_matches(|c| c == '.' || c == ' ');
+    if truncated.is_empty() {
+        return "chat_export".to_string();
+    }
+    let stem = truncated.split('.').next().unwrap_or(truncated);
+    let is_win_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        format!("_{truncated}")
+    } else {
+        truncated.to_string()
+    }
+}
+
+fn read_pbtxt_chat_title(app_data: &Path, conv: &str) -> Option<String> {
+    let pb_path = app_data.join("annotations").join(format!("{conv}.pbtxt"));
+    let content = fs::read_to_string(pb_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("title:") {
+            let val = rest.trim();
+            if val.starts_with('"') {
+                let mut idx = 0usize;
+                if let Some(title) = parse_string(val.as_bytes(), &mut idx) {
+                    let clean = title.trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_chat_export(state: &AppState, conv: &str) -> Result<(String, String, usize), String> {
+    let t_path = transcript_path(&state.app_data, conv);
+    let f = File::open(&t_path).map_err(|_| "Transcript not found".to_string())?;
+    let file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let cutoff = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|s| s.cutoffs.get(conv).copied())
+        .filter(|c| file_size >= c.bytes_len);
+
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut buf = Vec::with_capacity(4096);
+    let mut offset: u64 = 0;
+    let mut last_step: Option<u64> = None;
+    let mut entries: Vec<ChatExportEntry> = Vec::new();
+
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line_end = offset.saturating_add(n as u64);
+        offset = line_end;
+        if !buf.ends_with(b"\n") {
+            break;
+        }
+        let trimmed = trim_ascii(&buf);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((step_index, kind, created_at, content_pos)) = parse_search_line(trimmed) else {
+            continue;
+        };
+        if cutoff.is_some_and(|c| line_end <= c.bytes_len && step_index > c.max_step) {
+            continue;
+        }
+
+        if last_step.is_some_and(|prev| step_index <= prev) {
+            entries.retain(|e| e.step_index < step_index);
+        }
+        last_step = Some(step_index);
+
+        if kind != StepKind::UserInput && kind != StepKind::PlannerResponse {
+            continue;
+        }
+        let Some(pos) = content_pos else {
+            continue;
+        };
+        let mut c_idx = pos;
+        let Some(raw_content) = parse_string(trimmed, &mut c_idx) else {
+            continue;
+        };
+
+        let text = if kind == StepKind::UserInput {
+            if is_compact_request_text(&raw_content) {
+                continue;
+            }
+            if raw_content.contains("<SYSTEM_MESSAGE>")
+                && raw_content.contains("</SYSTEM_MESSAGE>")
+                && !raw_content.contains("<USER_REQUEST>")
+            {
+                continue;
+            }
+            extract_clean_user_text(&raw_content)
+        } else {
+            raw_content.trim().to_string()
+        };
+
+        if text.is_empty() {
+            continue;
+        }
+
+        entries.push(ChatExportEntry {
+            step_index,
+            is_user: kind == StepKind::UserInput,
+            time: format_export_timestamp(&created_at),
+            text,
+        });
+    }
+
+    if entries.is_empty() {
+        return Err("Nothing to export yet".to_string());
+    }
+
+    let titles = resolve_chat_titles(state);
+    let chat_title = titles
+        .get(conv)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_pbtxt_chat_title(&state.app_data, conv))
+        .or_else(|| {
+            entries.iter().find(|e| e.is_user).and_then(|e| {
+                let first_line = e.text.lines().next().unwrap_or("").trim();
+                if first_line.is_empty() {
+                    None
+                } else {
+                    Some(truncate_chars(first_line, 50))
+                }
+            })
+        })
+        .unwrap_or_else(|| "Chat Export".to_string());
+
+    let mut md = String::with_capacity(entries.len().saturating_mul(512).max(1024));
+    md.push_str(&format!(
+        "# {chat_title}\n\n*Total messages: {}*\n\n---\n\n",
+        entries.len()
+    ));
+
+    for entry in &entries {
+        let time_str = if entry.time.is_empty() {
+            String::new()
+        } else {
+            format!(" `[{}]`", entry.time)
+        };
+        if entry.is_user {
+            md.push_str(&format!(
+                "### \u{1F464} User{time_str}:\n\n{}\n\n---\n\n",
+                entry.text
+            ));
+        } else {
+            md.push_str(&format!(
+                "### \u{1F916} Assistant{time_str}:\n\n{}\n\n---\n\n",
+                entry.text
+            ));
+        }
+    }
+
+    let filename = format!("{}.md", sanitize_export_filename(&chat_title));
+    Ok((filename, md, entries.len()))
+}
+
+#[cfg(target_os = "windows")]
+fn prompt_save_export_dialog(suggested_filename: &str) -> SaveDialogOutcome {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ps_path = env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    let script = concat!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "$d = New-Object System.Windows.Forms.SaveFileDialog; ",
+        "$d.Title = 'Export Chat'; ",
+        "$d.Filter = 'Markdown files (*.md)|*.md|All files (*.*)|*.*'; ",
+        "$d.DefaultExt = 'md'; ",
+        "$d.AddExtension = $true; ",
+        "$d.OverwritePrompt = $true; ",
+        "$d.FileName = $env:ANTIMETRO_EXPORT_NAME; ",
+        "$dl = $null; ",
+        "try { ",
+        "$k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders'; ",
+        "$v = (Get-ItemProperty -Path $k -Name '{374DE290-123F-4565-9164-39C4925E467B}' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'; ",
+        "if ($v) { $dl = [Environment]::ExpandEnvironmentVariables($v) } ",
+        "} catch {} ",
+        "if (-not $dl -or -not (Test-Path $dl)) { $dl = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads' } ",
+        "if (Test-Path $dl) { $d.InitialDirectory = $dl } ",
+        "$owner = New-Object System.Windows.Forms.Form; ",
+        "$owner.TopMost = $true; ",
+        "$owner.Opacity = 0; ",
+        "$owner.FormBorderStyle = 'None'; ",
+        "$owner.ShowInTaskbar = $false; ",
+        "$owner.Width = 1; $owner.Height = 1; ",
+        "$res = $d.ShowDialog($owner); ",
+        "$owner.Dispose(); ",
+        "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $d.FileName) { ",
+        "[Console]::Out.Write($d.FileName) ",
+        "}"
+    );
+
+    let Ok(out) = Command::new(ps_path)
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("ANTIMETRO_EXPORT_NAME", suggested_filename)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return SaveDialogOutcome::Unavailable;
+    };
+
+    if !out.status.success() {
+        return SaveDialogOutcome::Unavailable;
+    }
+    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if chosen.is_empty() {
+        SaveDialogOutcome::Cancelled
+    } else {
+        SaveDialogOutcome::SavedPath(PathBuf::from(chosen))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prompt_save_export_dialog(suggested_filename: &str) -> SaveDialogOutcome {
+    let script = r#"POSIX path of (choose file name with prompt "Export Chat" default name (system attribute "ANTIMETRO_EXPORT_NAME") default location (path to downloads folder))"#;
+    let Ok(out) = Command::new("osascript")
+        .args(["-e", script])
+        .env("ANTIMETRO_EXPORT_NAME", suggested_filename)
+        .output()
+    else {
+        return SaveDialogOutcome::Unavailable;
+    };
+
+    if out.status.success() {
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if chosen.is_empty() {
+            SaveDialogOutcome::Cancelled
+        } else {
+            SaveDialogOutcome::SavedPath(PathBuf::from(chosen))
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+            SaveDialogOutcome::Cancelled
+        } else {
+            SaveDialogOutcome::Unavailable
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn prompt_save_export_dialog(suggested_filename: &str) -> SaveDialogOutcome {
+    let dl_dir = home_dir().join("Downloads");
+    let default_target = if dl_dir.is_dir() {
+        dl_dir.join(suggested_filename)
+    } else {
+        home_dir().join(suggested_filename)
+    };
+    let target_str = default_target.to_string_lossy().into_owned();
+
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title=Export Chat",
+            "--file-filter=Markdown files (*.md) | *.md",
+            "--file-filter=All files | *",
+            &format!("--filename={target_str}"),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return if chosen.is_empty() {
+                SaveDialogOutcome::Cancelled
+            } else {
+                SaveDialogOutcome::SavedPath(PathBuf::from(chosen))
+            };
+        }
+        if out.status.code() == Some(1) {
+            return SaveDialogOutcome::Cancelled;
+        }
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getsavefilename", &target_str, "*.md|Markdown files"])
+        .output()
+    {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return if chosen.is_empty() {
+                SaveDialogOutcome::Cancelled
+            } else {
+                SaveDialogOutcome::SavedPath(PathBuf::from(chosen))
+            };
+        }
+        if out.status.code() == Some(1) {
+            return SaveDialogOutcome::Cancelled;
+        }
+    }
+
+    SaveDialogOutcome::Unavailable
+}
+
+fn handle_post_export_chat(state: &AppState, body: &[u8]) -> (u16, String) {
+    let conv = parse_json_string_field(body, "conversationId")
+        .or_else(|| state.default_conv.clone())
+        .unwrap_or_default();
+
+    if is_draft_conv(&conv) || !is_valid_conv_id(&conv) {
+        return (
+            400,
+            r#"{"ok":false,"error":"No active conversation ID"}"#.to_string(),
+        );
+    }
+
+    let (filename, markdown, count) = match build_chat_export(state, &conv) {
+        Ok(res) => res,
+        Err(msg) => {
+            return (
+                200,
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&msg)),
+            );
+        }
+    };
+
+    match prompt_save_export_dialog(&filename) {
+        SaveDialogOutcome::SavedPath(path) => match fs::write(&path, markdown.as_bytes()) {
+            Ok(()) => {
+                let saved_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&filename);
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"saved":true,"count":{count},"filename":"{}"}}"#,
+                        json_escape(saved_name)
+                    ),
+                )
+            }
+            Err(err) => (
+                200,
+                format!(
+                    r#"{{"ok":false,"error":"{}"}}"#,
+                    json_escape(&format!("Failed to save file: {err}"))
+                ),
+            ),
+        },
+        SaveDialogOutcome::Cancelled => (200, r#"{"ok":true,"cancelled":true}"#.to_string()),
+        SaveDialogOutcome::Unavailable => (
+            200,
+            format!(
+                r#"{{"ok":false,"fallback_download":true,"count":{count},"filename":"{}","markdown":"{}"}}"#,
+                json_escape(&filename),
+                json_escape(&markdown)
+            ),
+        ),
+    }
+}
+
 fn trigger_undo_compact_via_ls(
     state: &AppState,
     conv: &str,
@@ -2722,6 +3182,15 @@ fn cached_quota_json(state: &AppState, force: bool) -> Option<String> {
     }
 }
 
+fn inject_quota_seq(json: &str, seq: u64) -> String {
+    const PREFIX: &str = r#"{"available":true,"#;
+    if let Some(rest) = json.strip_prefix(PREFIX) {
+        format!(r#"{{"available":true,"seq":{seq},{rest}"#)
+    } else {
+        json.to_string()
+    }
+}
+
 fn handle_get_quota(state: &AppState, force: bool) -> String {
     if let Some(cached) = cached_quota_json(state, force) {
         return cached;
@@ -2765,9 +3234,11 @@ fn handle_get_quota(state: &AppState, force: bool) -> String {
         if force {
             guard.last_force_at = Some(now);
         }
-        guard.last_good_json = fresh_json.clone();
-        guard.json = fresh_json.clone();
-        fresh_json
+        guard.seq = guard.seq.saturating_add(1);
+        let tagged = inject_quota_seq(&fresh_json, guard.seq);
+        guard.last_good_json = tagged.clone();
+        guard.json = tagged.clone();
+        tagged
     } else if !guard.last_good_json.is_empty() {
         guard.json = guard.last_good_json.clone();
         guard.last_good_json.clone()
@@ -6451,8 +6922,89 @@ mod tests {
         let second = handle_get_quota(&state, true);
         assert!(second.contains(r#""available":true"#));
         assert!(second.contains(r#""pct":80"#));
+        assert!(second.contains(r#""seq":1"#));
 
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_export_formats_english_markdown_and_respects_rewind_and_cutoff() {
+        let dir = env::temp_dir().join(format!("antimetro_test_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = "66666666-6666-6666-6666-666666666666";
+        let t_path = transcript_path(&dir, conv);
+        fs::create_dir_all(t_path.parent().unwrap()).unwrap();
+        let ann_dir = dir.join("annotations");
+        fs::create_dir_all(&ann_dir).unwrap();
+        fs::write(
+            ann_dir.join(format!("{conv}.pbtxt")),
+            "title: \"My: Test/Chat?\"\n",
+        )
+        .unwrap();
+
+        let lines = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-31T10:00:00.123Z","content":"<USER_REQUEST>\nHello world\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"}"#, "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-31T10:00:05Z","content":"Old branch reply"}"#, "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-31T10:00:07Z","content":"Final reply"}"#, "\n",
+            r#"{"step_index":2,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-31T10:01:00Z","content":"<SYSTEM_MESSAGE>\ninternal\n</SYSTEM_MESSAGE>"}"#, "\n",
+            r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-31T10:02:00Z","content":"<USER_REQUEST>\n/compact\n</USER_REQUEST>"}"#, "\n"
+        );
+        fs::write(&t_path, lines).unwrap();
+
+        let state = AppState {
+            app_data: dir.clone(),
+            notes_dir: dir.join("notes"),
+            token: None,
+            default_conv: None,
+            ls_address: None,
+            csrf_token: None,
+            preload_js: String::new(),
+            settings: Arc::new(Mutex::new(SettingsStore {
+                chats: HashMap::new(),
+                chat_order: Vec::new(),
+                draft: Settings::default(),
+                draft_updated_at: 0,
+                draft_epoch: 1,
+                has_pending_draft: false,
+                cutoffs: HashMap::new(),
+                cutoff_order: Vec::new(),
+                auto_update_check: true,
+                update_checked_at: 0,
+                latest_version: String::new(),
+                rev: 1,
+                path: dir.join("settings.json"),
+            })),
+            notes_lock: Arc::new(Mutex::new(())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            scans: Arc::new(Mutex::new(HashMap::new())),
+            chat_titles: Arc::new(Mutex::new((0, HashMap::new()))),
+            ls_live: Arc::new(Mutex::new(LsLiveCache::default())),
+            ls_live_fetch_lock: Arc::new(Mutex::new(())),
+            quota_cache: Arc::new(Mutex::new(QuotaCache::default())),
+            quota_fetch_lock: Arc::new(Mutex::new(())),
+            last_prune_at: Arc::new(Mutex::new(None)),
+            search_gen: Arc::new(AtomicUsize::new(0)),
+            done_sound_mp3: Arc::new(OnceLock::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (filename, md, count) = build_chat_export(&state, conv).unwrap();
+        assert_eq!(filename, "My_ Test_Chat_.md");
+        assert_eq!(count, 2);
+        assert!(md.starts_with("# My: Test/Chat?\n\n*Total messages: 2*\n\n---\n\n"));
+        assert!(md.contains("### \u{1F464} User `[2026-12-31 10:00:00]`:"));
+        assert!(md.contains("Hello world"));
+        assert!(md.contains("### \u{1F916} Assistant `[2026-12-31 10:00:07]`:"));
+        assert!(!md.contains("Antigravity"));
+        assert!(md.contains("Final reply"));
+        assert!(!md.contains("Old branch reply"));
+        assert!(!md.contains("ADDITIONAL_METADATA"));
+        assert!(!md.contains("SYSTEM_MESSAGE"));
+        assert!(!md.contains("/compact"));
+        assert_eq!(sanitize_export_filename("CON"), "_CON");
+        assert_eq!(sanitize_export_filename("..."), "chat_export");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

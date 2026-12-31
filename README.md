@@ -2,7 +2,7 @@
 
 **Live token meter, model quota rings, smart auto-compact, per-chat notes, and instant search for Antigravity App 2.0.**
 
-Tested on **Antigravity App 2.0 (v2.42.0)** · Pure **Rust** (`0` external crates, ~690 KB) · By **[izomondo](https://izomondo.com)**
+Tested on **Antigravity App 2.0 (v2.43.1)** · Pure **Rust** (`0` external crates, ~690 KB) · By **[izomondo](https://izomondo.com)**
 
 <table>
   <tr>
@@ -38,7 +38,7 @@ Once a chat passes **150K–200K tokens**:
 
 - **Live context meter & breakdown** — shows exact tokens in the current chat (`0–512K` scale with calm color zones), session delta (`+19 075 / session` or `-298 363 / session` right after compaction), and a hover breakdown on the main counter (`Files & tools`, `System`, `Replies`, `Summary`, `You`).
 - **Model quota rings at a glance** — displays your **Gemini** and **Other** (Claude/GPT) weekly (`W`) and 5-hour (`5h`) limits right under the meter with per-session quota deltas (`0%`, `-1%`, `-6%`), highlighting the active chat's quota pool, with color-coded progress rings and `Resets in ...` tooltips updating live during active turns.
-- **1-click Compact & safe Undo** — compact anytime with **Compact now**, or revert an accidental compaction in one click with **Undo** without touching your files.
+- **1-click Compact, safe Undo & Export chat** — compact anytime with **Compact now**, revert an accidental compaction in one click with **Undo**, or export the current chat to a clean English Markdown file via **Export chat** (with a native Save As dialog defaulting to your Downloads folder).
 - **Smart Auto-compact** — toggle **Auto-compact** and drag the blue threshold pin right on the meter (`10K–500K`). Remembered per chat and always waits until the model finishes its turn.
 - **Per-chat Notes** — fast card-based notes with automatic saving, auto-continuing bullet/numbered lists (`Enter` / `Shift+Enter`) with automatic renumbering, **Pin to top**, drag-and-drop card reordering within pinned/unpinned groups, instant edit on short cards (`<= 5` lines) and clean 5-line collapse when you click away, and automatic cleanup when you delete a chat in Antigravity.
 - **Instant Search (`Ctrl+F` / `Cmd+F`)** — search across up to 500 recent chats (including archived chats), your notes, and older messages hidden after compaction (`before compact`), or narrow search to the current chat with one click.
@@ -51,10 +51,10 @@ Once a chat passes **150K–200K tokens**:
 ## Easy Installation (No Rust Required)
 
 1. Download the archive for your OS from **[Releases](https://github.com/izomondo/antimetro/releases)**:
-   - **Windows (x64):** `Antimetro-v1.5.5-Windows-x64.zip`
-   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.5-macOS-arm64.zip`
-   - **macOS (Intel):** `Antimetro-v1.5.5-macOS-x64.zip`
-   - **Linux (x64):** `Antimetro-v1.5.5-Linux-x64.tar.gz`
+   - **Windows (x64):** `Antimetro-v1.5.6-Windows-x64.zip`
+   - **macOS (Apple Silicon M1–M4):** `Antimetro-v1.5.6-macOS-arm64.zip`
+   - **macOS (Intel):** `Antimetro-v1.5.6-macOS-x64.zip`
+   - **Linux (x64):** `Antimetro-v1.5.6-Linux-x64.tar.gz`
 2. Unpack and run the installer:
    - **Windows:** Double-click **`Install.bat`** (if Windows SmartScreen asks, click *More info → Run anyway* — release binaries are unsigned and built publicly via GitHub Actions).
    - **macOS:** Double-click **`Install.command`** (if macOS asks, allow it in *System Settings → Privacy & Security*).
